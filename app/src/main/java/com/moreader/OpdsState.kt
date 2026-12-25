@@ -34,6 +34,7 @@ data class OpdsUiState(
     val isFailuresExpanded: Boolean = false,
     val batchProgress: BatchDownloadProgress? = null,
     val statusMessage: String? = null,
+    val statusIsError: Boolean = false,
     val error: String? = null
 ) {
     val canGoBack: Boolean get() = navStack.size > 1

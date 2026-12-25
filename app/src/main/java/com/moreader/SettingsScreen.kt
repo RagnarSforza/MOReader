@@ -238,6 +238,7 @@ fun SettingsScreen(
                 }
                 SettingsSection.PLUGINS -> {
                     PluginsSectionContent(
+                        settings = settings,
                         host = host,
                         availableThemes = availableThemes,
                         themeStore = themeStore,
@@ -247,6 +248,7 @@ fun SettingsScreen(
                         fgSecondary = fgSecondary,
                         accent = accent,
                         errorColor = Color(tokens.error),
+                        onSettingsChange = onSettingsChange,
                         onOpenThemePlugin = { themeId ->
                             openThemeEditor(themeId, returnTo = SettingsSection.PLUGINS)
                         },
@@ -750,6 +752,7 @@ private fun NotificationsSectionContent(
 @SuppressLint("LocalContextGetResourceValueCall")
 @Composable
 private fun PluginsSectionContent(
+    settings: AppSettings,
     host: PluginHost,
     availableThemes: List<ThemeTokens>,
     themeStore: ThemeStore,
@@ -759,6 +762,7 @@ private fun PluginsSectionContent(
     fgSecondary: Color,
     accent: Color,
     errorColor: Color,
+    onSettingsChange: (AppSettings) -> Unit,
     onOpenThemePlugin: (String) -> Unit,
     onThemeImported: (ThemeTokens) -> Unit
 ) {
@@ -862,6 +866,51 @@ private fun PluginsSectionContent(
                     fontSize = 22.sp,
                     fontWeight = FontWeight.SemiBold
                 )
+            }
+        }
+    }
+
+    // Настройка плагина отзывов: выбор активного драйвера хранилища
+    val storagePlugins = remember(host) { host.getStoragePlugins() }
+    val hasReviewsPlugin = remember(host) { host.getActiveReviewPlugin() != null }
+    if (hasReviewsPlugin && storagePlugins.isNotEmpty()) {
+        val reviewPluginId = "plugin.reviews.default"
+        val currentDriver = settings.pluginValues[reviewPluginId]?.get("storageDriver")
+            ?.takeIf { id -> storagePlugins.any { it.driverId == id } }
+            ?: storagePlugins.first().driverId
+
+        SettingsGroupCard(surface = surface, fg = fg) {
+            Text(
+                text = stringResource(R.string.settings_reviews_plugin),
+                color = accent,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(bottom = 4.dp)
+            )
+            Text(
+                text = stringResource(R.string.settings_storage_driver),
+                color = fgSecondary,
+                fontSize = 12.sp,
+                modifier = Modifier.padding(bottom = 8.dp)
+            )
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                storagePlugins.forEach { storage ->
+                    val label = (storage as? com.moreader.core.ReaderPlugin)?.name ?: storage.driverId
+                    ChipOption(
+                        label = label,
+                        selected = storage.driverId == currentDriver,
+                        fg = fg,
+                        accent = accent
+                    ) {
+                        val updatedMap = settings.pluginValues.toMutableMap()
+                        val reviewMap = (updatedMap[reviewPluginId].orEmpty() + ("storageDriver" to storage.driverId))
+                        updatedMap[reviewPluginId] = reviewMap
+                        onSettingsChange(settings.copy(pluginValues = updatedMap))
+                    }
+                }
             }
         }
     }

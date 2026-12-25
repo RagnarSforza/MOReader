@@ -470,6 +470,7 @@ class OpdsFunctionalTest {
         libraryStore.upsert(externalBook)
 
         try {
+            var openedBook: ShelfBook? = null
             composeRule.setContent {
                 OpdsScreen(
                     PluginScreenContext(
@@ -483,7 +484,7 @@ class OpdsFunctionalTest {
                         onSettingsChange = {},
                         onNavigate = {},
                         onBackToShelf = {},
-                        onOpenBook = {},
+                        onOpenBook = { openedBook = it },
                         onBookFileAdded = { _, _, _ -> },
                         onBookFileRemoved = {}
                     )
@@ -501,6 +502,15 @@ class OpdsFunctionalTest {
             waitForText(res.getString(R.string.opds_downloaded))
             composeRule.onNodeWithText(res.getString(R.string.opds_downloaded)).assertIsDisplayed()
             assertEquals(0, plugin.downloadCalls.size)
+
+            // Tapping Downloaded -> Read opens the existing file with its LibraryStore bookId and chapters
+            composeRule.onNodeWithText(res.getString(R.string.opds_downloaded)).performClick()
+            composeRule.onNodeWithText(res.getString(R.string.action_read)).performClick()
+            composeRule.waitUntil(5_000L) { openedBook != null }
+            val actualBook = checkNotNull(openedBook)
+            assertEquals(externalBook.id, actualBook.bookId)
+            assertEquals(externalFile.absolutePath, actualBook.fileUri)
+            assertTrue(actualBook.document.chapters.isNotEmpty())
         } finally {
             libraryStore.removeByUri(externalFile.absolutePath)
             externalFile.delete()

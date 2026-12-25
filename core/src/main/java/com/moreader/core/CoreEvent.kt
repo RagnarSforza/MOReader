@@ -20,4 +20,6 @@ sealed interface CoreEvent {
     data class ThemeChanged(
         val themeId: String
     ) : CoreEvent
+
+    data object ReviewsChanged : CoreEvent
 }

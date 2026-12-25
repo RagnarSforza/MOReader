@@ -207,6 +207,90 @@ class BookWebViewInstrumentedTest {
         }
     }
 
+    @Test
+    fun openBookBeforeLayoutLoadsChapterOnceSized() {
+        val webViewRef = AtomicReference<BookWebView>()
+        val doc = sampleDoc()
+        val theme = sampleTheme()
+
+        instrumentation.runOnMainSync {
+            val view = BookWebView(context)
+            // Mirrors AndroidView(factory = { BookWebView(ctx).apply { openBook(...) } }) before first layout
+            view.openBook(doc, theme)
+            view.measure(
+                android.view.View.MeasureSpec.makeMeasureSpec(1080, android.view.View.MeasureSpec.EXACTLY),
+                android.view.View.MeasureSpec.makeMeasureSpec(1920, android.view.View.MeasureSpec.EXACTLY)
+            )
+            view.layout(0, 0, 1080, 1920)
+            webViewRef.set(view)
+        }
+
+        val view = webViewRef.get()
+        val text = evalUntil(view, "document.body ? document.body.innerText : ''") {
+            it.contains("First chapter content")
+        }
+        assertTrue("Expected deferred chapter load to render once sized, got: $text", text.contains("First chapter content"))
+
+        instrumentation.runOnMainSync {
+            view.destroy()
+        }
+    }
+
+    @Test
+    fun bookReaderViewPreloadsAdjacentChaptersAndRotatesSlotsSeamlessly() {
+        val readerRef = AtomicReference<BookReaderView>()
+        val reportedChapters = mutableListOf<Int>()
+        val doc = sampleDoc()
+        val theme = sampleTheme()
+
+        instrumentation.runOnMainSync {
+            val reader = BookReaderView(context)
+            reader.onPositionChanged = { ch, _, _ -> reportedChapters.add(ch) }
+            reader.measure(
+                android.view.View.MeasureSpec.makeMeasureSpec(1080, android.view.View.MeasureSpec.EXACTLY),
+                android.view.View.MeasureSpec.makeMeasureSpec(1920, android.view.View.MeasureSpec.EXACTLY)
+            )
+            reader.layout(0, 0, 1080, 1920)
+            reader.openBook(doc, theme)
+            readerRef.set(reader)
+        }
+
+        val reader = readerRef.get()
+        // Wait for chapter 0 to finish loading
+        val ch0Text = evalUntil(reader.activeWebViewForTest(), "document.body ? document.body.innerText : ''") {
+            it.contains("First chapter content")
+        }
+        assertTrue(ch0Text.contains("First chapter content"))
+        // Give background preload slot a moment to finish loading chapter 1
+        Thread.sleep(500)
+
+        // Advance to chapter 1 via nextPage() -> smooth boundary animation rotates preloaded nextView into currentView
+        instrumentation.runOnMainSync { reader.nextPage() }
+        val deadline = System.currentTimeMillis() + 3_000L
+        while (reader.currentChapterForTest() != 1 && System.currentTimeMillis() < deadline) {
+            Thread.sleep(50)
+        }
+        assertEquals(1, reader.currentChapterForTest())
+
+        val ch1Text = evalUntil(reader.activeWebViewForTest(), "document.body ? document.body.innerText : ''") {
+            it.contains("Second chapter content")
+        }
+        assertTrue(ch1Text.contains("Second chapter content"))
+
+        // Go back to chapter 0 via prevPage() -> rotates preloaded prevView back into currentView
+        instrumentation.runOnMainSync { reader.prevPage() }
+        val backDeadline = System.currentTimeMillis() + 3_000L
+        while (reader.currentChapterForTest() != 0 && System.currentTimeMillis() < backDeadline) {
+            Thread.sleep(50)
+        }
+        assertEquals(0, reader.currentChapterForTest())
+        assertTrue("Expected chapter 1 and back to 0 in $reportedChapters", reportedChapters.contains(1))
+
+        instrumentation.runOnMainSync {
+            reader.destroyViews()
+        }
+    }
+
     private fun evalUntil(view: BookWebView, script: String, predicate: (String) -> Boolean): String {
         val deadline = System.currentTimeMillis() + 8_000L
         var last = ""

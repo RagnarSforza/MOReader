@@ -104,4 +104,43 @@ class PluginHostTest {
 
         assertEquals(listOf(event), received)
     }
+
+    @Test
+    fun `registers storage and review plugins and respects preferredStorageDriver`() {
+        val host = PluginHost()
+        val sqlite = object : ReaderPlugin, StoragePlugin {
+            override val id = "storage.sqlite"
+            override val name = "SQLite"
+            override val version = "1.0"
+            override val driverId = "sqlite"
+            override fun onLoad(context: PluginContext) = context.registerStorage(this)
+            override suspend fun write(record: StorageRecord) = Unit
+            override suspend fun read(collection: String, id: String): StorageRecord? = null
+            override suspend fun search(query: StorageQuery): List<StorageRecord> = emptyList()
+            override suspend fun delete(collection: String, id: String): Boolean = false
+        }
+        val cloud = object : ReaderPlugin, StoragePlugin {
+            override val id = "storage.cloud"
+            override val name = "Cloud"
+            override val version = "1.0"
+            override val driverId = "cloud"
+            override fun onLoad(context: PluginContext) = context.registerStorage(this)
+            override suspend fun write(record: StorageRecord) = Unit
+            override suspend fun read(collection: String, id: String): StorageRecord? = null
+            override suspend fun search(query: StorageQuery): List<StorageRecord> = emptyList()
+            override suspend fun delete(collection: String, id: String): Boolean = false
+        }
+
+        host.loadPlugin(sqlite)
+        host.loadPlugin(cloud)
+
+        assertEquals(2, host.getStoragePlugins().size)
+        assertEquals(sqlite, host.getActiveStorage())
+        host.preferredStorageDriver = "cloud"
+        assertEquals(cloud, host.getActiveStorage())
+        assertEquals(sqlite, host.getActiveStorage("sqlite"))
+
+        host.unloadPlugin("storage.cloud")
+        assertEquals(sqlite, host.getActiveStorage())
+    }
 }

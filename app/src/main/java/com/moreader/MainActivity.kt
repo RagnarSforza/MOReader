@@ -77,7 +77,9 @@ import com.moreader.core.ReaderCssCodec
 import com.moreader.epub.readium.ReadiumEpubPlugin
 import com.moreader.plugin.catalog.opds.DefaultOpdsPlugin
 import com.moreader.plugin.parser.fb2.Fb2Plugin
-import com.moreader.plugin.renderer.webview.BookWebView
+import com.moreader.plugin.renderer.webview.BookReaderView
+import com.moreader.plugin.reviews.DefaultReviewsPlugin
+import com.moreader.plugin.storage.sqlite.SqliteStoragePlugin
 import com.moreader.plugin.theme.defaultdark.DefaultDarkThemePlugin
 import com.moreader.plugin.theme.defaultlight.DefaultLightThemePlugin
 import kotlinx.coroutines.CancellationException
@@ -152,6 +154,8 @@ class MainActivity : ComponentActivity() {
         host.loadPlugin(ReadiumEpubPlugin(applicationContext))
         host.loadPlugin(Fb2Plugin())
         host.loadPlugin(DefaultOpdsPlugin())
+        host.loadPlugin(SqliteStoragePlugin(applicationContext))
+        host.loadPlugin(DefaultReviewsPlugin())
 
         val syncManager = LibrarySyncManager(applicationContext, host, libraryStore)
         val screenRegistry = createPluginScreenRegistry()
@@ -160,6 +164,11 @@ class MainActivity : ComponentActivity() {
             var settings by remember { mutableStateOf(settingsStore.load()) }
             var themeRevision by remember { mutableIntStateOf(0) }
             val systemDark = isSystemInDarkTheme()
+
+            LaunchedEffect(settings.pluginValues) {
+                host.preferredStorageDriver =
+                    settings.pluginValues[DefaultReviewsPlugin.PLUGIN_ID]?.get("storageDriver")
+            }
 
             val effectiveThemeId = if (settings.appearance.useSystemTheme) {
                 if (systemDark) "dark" else "light"
@@ -664,7 +673,7 @@ class MainActivity : ComponentActivity() {
                                     ) {
                                         AndroidView(
                                             factory = { ctx ->
-                                                BookWebView(ctx).apply {
+                                                BookReaderView(ctx).apply {
                                                     keepScreenOn = settings.appearance.keepScreenOn
                                                     onBottomCenterTap = { toggleActionBarReveal() }
                                                     brightnessSwipeEnabled = settings.appearance.brightnessSwipeEnabled
@@ -739,6 +748,7 @@ class MainActivity : ComponentActivity() {
                                                     isDraggingBrightness = false
                                                 }
                                             },
+                                            onRelease = { view -> view.destroyViews() },
                                             modifier = Modifier.fillMaxSize()
                                         )
 
@@ -919,17 +929,25 @@ class MainActivity : ComponentActivity() {
                                         onNavigate = navigateTo,
                                         onBackToShelf = { navigateTo(AppRoute.Bookshelf) },
                                         onOpenBook = { book ->
-                                            val bookId = book.bookId
-                                            val matchedUri = book.fileUri.ifBlank {
-                                                shelf.firstOrNull { it.id == bookId }?.fileUri.orEmpty()
-                                            }
-                                            scope.launch {
-                                                progressByBookId = withContext(Dispatchers.IO) {
-                                                    progressStore.markActive(bookId, matchedUri)
+                                            if (!isOpeningBook) {
+                                                isOpeningBook = true
+                                                scope.launch {
+                                                    try {
+                                                        val bookId = book.bookId
+                                                        val matchedUri = book.fileUri.ifBlank {
+                                                            shelf.firstOrNull { it.id == bookId }?.fileUri.orEmpty()
+                                                        }
+                                                        val updatedProgress = withContext(Dispatchers.IO) {
+                                                            progressStore.markActive(bookId, matchedUri)
+                                                        }
+                                                        progressByBookId = updatedProgress
+                                                        lastActiveBookId = bookId
+                                                        openedBook = book.copy(fileUri = matchedUri)
+                                                    } finally {
+                                                        isOpeningBook = false
+                                                    }
                                                 }
-                                                lastActiveBookId = bookId
                                             }
-                                            openedBook = book.copy(fileUri = matchedUri)
                                         },
                                         onBookFileAdded = { fileUri, fileName, metaHint ->
                                             shelf = syncManager.importBook(fileUri, fileName, metaHint)

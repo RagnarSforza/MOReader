@@ -57,13 +57,19 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.rememberCoroutineScope
 import com.moreader.core.BookDocument
 import com.moreader.core.LibrarySortBy
 import com.moreader.core.LibraryViewMode
+import com.moreader.core.MatchedReviews
 import com.moreader.core.NotificationSettings
 import com.moreader.core.PluginHost
+import com.moreader.core.ReviewMatchQuery
+import com.moreader.core.ReviewRecord
 import com.moreader.core.ThemeTokens
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
@@ -109,8 +115,34 @@ fun BookshelfScreen(
     var filterGenre by remember { mutableStateOf<String?>(null) }
     var detailsBook by remember { mutableStateOf<LibraryBook?>(null) }
     var deleteCandidate by remember { mutableStateOf<LibraryBook?>(null) }
+    var reviewEditorTarget by remember { mutableStateOf<ReviewEditorTarget?>(null) }
+    var viewingMatchedBook by remember { mutableStateOf<LibraryBook?>(null) }
+    var reviewsVersion by remember { mutableIntStateOf(0) }
+    var matchedReviewsByBookId by remember { mutableStateOf<Map<String, MatchedReviews>>(emptyMap()) }
+    val reviewPlugin = remember(host) { host.getActiveReviewPlugin() }
+    val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
     val gridState = rememberLazyGridState()
+
+    LaunchedEffect(books, reviewPlugin, reviewsVersion) {
+        val plugin = reviewPlugin
+        if (plugin == null || books.isEmpty()) {
+            matchedReviewsByBookId = emptyMap()
+            return@LaunchedEffect
+        }
+        matchedReviewsByBookId = withContext(Dispatchers.IO) {
+            books.associate { b ->
+                b.id to plugin.findMatchingReviews(
+                    ReviewMatchQuery(
+                        bookId = b.id,
+                        bookTitle = b.title,
+                        authors = b.authors,
+                        seriesName = b.series
+                    )
+                )
+            }
+        }
+    }
 
     LaunchedEffect(selectedSort, filterAuthor, filterSeries, filterGenre) {
         listState.scrollToItem(0)
@@ -127,7 +159,7 @@ fun BookshelfScreen(
         books.flatMap { it.genres }.map { it.trim() }.filter { it.isNotEmpty() }.distinct().sorted()
     }
 
-    val filteredAndSorted = remember(books, filterAuthor, filterSeries, filterGenre, selectedSort) {
+    val filteredAndSorted = remember(books, filterAuthor, filterSeries, filterGenre, selectedSort, matchedReviewsByBookId) {
         val filtered = books.filter { book ->
             (filterAuthor == null || book.authors.any { it.equals(filterAuthor, ignoreCase = true) }) &&
                 (filterSeries == null || book.series.equals(filterSeries, ignoreCase = true)) &&
@@ -135,7 +167,12 @@ fun BookshelfScreen(
         }
 
         when (selectedSort) {
-            LibrarySortBy.DATE_ADDED, LibrarySortBy.PERSONAL_RATING -> {
+            LibrarySortBy.PERSONAL_RATING -> filtered.sortedWith(
+                compareByDescending<LibraryBook> { b -> matchedReviewsByBookId[b.id]?.primaryRating?.score ?: 0 }
+                    .thenByDescending { b -> b.addedAt }
+                    .thenBy { b -> b.title.lowercase() }
+            )
+            LibrarySortBy.DATE_ADDED -> {
                 // Группируем книги одной серии по максимальному времени добавления серии,
                 // а внутри серии всегда сохраняем порядок номеров (#1, #2, #3...)
                 val seriesMaxAddedAt = filtered
@@ -341,9 +378,13 @@ fun BookshelfScreen(
                 ) {
                     items(filteredAndSorted, key = { it.fileUri }) { item ->
                         val progress = if (showProgress) readingProgress[item.id] else null
+                        val matched = matchedReviewsByBookId[item.id] ?: MatchedReviews()
                         BookListRow(
                             item = item,
                             progressPercent = progress?.progressPercent,
+                            matchedReviews = matched,
+                            tokens = tokens,
+                            canReview = reviewPlugin != null,
                             textPrimary = textPrimary,
                             textSecondary = textSecondary,
                             surface = surface,
@@ -351,6 +392,15 @@ fun BookshelfScreen(
                             errorColor = errorColor,
                             onClick = { onBookClick(item) },
                             onShowDetails = { detailsBook = item },
+                            onLeaveReview = {
+                                reviewEditorTarget = ReviewEditorTarget(
+                                    bookId = item.id,
+                                    bookTitle = item.title.ifBlank { item.fileName },
+                                    authors = item.authors,
+                                    seriesName = item.series
+                                )
+                            },
+                            onViewReviews = { viewingMatchedBook = item },
                             onShare = { onBookShare(item) },
                             onRequestDelete = { deleteCandidate = item }
                         )
@@ -375,10 +425,14 @@ fun BookshelfScreen(
                 ) {
                     items(filteredAndSorted, key = { it.fileUri }) { item ->
                         val progress = if (showProgress) readingProgress[item.id] else null
+                        val matched = matchedReviewsByBookId[item.id] ?: MatchedReviews()
                         BookCard(
                             item = item,
                             compact = cols >= 4,
                             progressPercent = progress?.progressPercent,
+                            matchedReviews = matched,
+                            tokens = tokens,
+                            canReview = reviewPlugin != null,
                             textPrimary = textPrimary,
                             textSecondary = textSecondary,
                             surface = surface,
@@ -386,6 +440,15 @@ fun BookshelfScreen(
                             errorColor = errorColor,
                             onClick = { onBookClick(item) },
                             onShowDetails = { detailsBook = item },
+                            onLeaveReview = {
+                                reviewEditorTarget = ReviewEditorTarget(
+                                    bookId = item.id,
+                                    bookTitle = item.title.ifBlank { item.fileName },
+                                    authors = item.authors,
+                                    seriesName = item.series
+                                )
+                            },
+                            onViewReviews = { viewingMatchedBook = item },
                             onShare = { onBookShare(item) },
                             onRequestDelete = { deleteCandidate = item }
                         )
@@ -397,9 +460,13 @@ fun BookshelfScreen(
 
     detailsBook?.let { book ->
         val progress = if (showProgress) readingProgress[book.id] else null
+        val matched = matchedReviewsByBookId[book.id] ?: MatchedReviews()
         BookDetailsDialog(
             book = book,
             progressPercent = progress?.progressPercent,
+            matchedReviews = matched,
+            canReview = reviewPlugin != null,
+            tokens = tokens,
             surface = surface,
             textPrimary = textPrimary,
             textSecondary = textSecondary,
@@ -408,7 +475,99 @@ fun BookshelfScreen(
                 detailsBook = null
                 onBookClick(book)
             },
+            onAddReview = {
+                reviewEditorTarget = ReviewEditorTarget(
+                    bookId = book.id,
+                    bookTitle = book.title.ifBlank { book.fileName },
+                    authors = book.authors,
+                    seriesName = book.series
+                )
+            },
+            onEditReview = { existing ->
+                reviewEditorTarget = ReviewEditorTarget(
+                    bookId = existing.bookId ?: book.id,
+                    bookTitle = existing.bookTitle ?: book.title.ifBlank { book.fileName },
+                    authors = book.authors.ifEmpty { listOfNotNull(existing.authorName) },
+                    seriesName = existing.seriesName ?: book.series,
+                    initialType = existing.targetType,
+                    editingReview = existing
+                )
+            },
+            onDeleteReview = { existing ->
+                val plugin = reviewPlugin ?: return@BookDetailsDialog
+                scope.launch {
+                    withContext(Dispatchers.IO) { plugin.deleteReview(existing.id) }
+                    reviewsVersion++
+                }
+            },
             onDismiss = { detailsBook = null }
+        )
+    }
+
+    viewingMatchedBook?.let { book ->
+        val matched = matchedReviewsByBookId[book.id] ?: MatchedReviews()
+        if (matched.isEmpty) {
+            viewingMatchedBook = null
+        } else {
+            MatchedReviewsDialog(
+                title = book.title.ifBlank { book.fileName },
+                matched = matched,
+                tokens = tokens,
+                onAddReview = {
+                    viewingMatchedBook = null
+                    reviewEditorTarget = ReviewEditorTarget(
+                        bookId = book.id,
+                        bookTitle = book.title.ifBlank { book.fileName },
+                        authors = book.authors,
+                        seriesName = book.series
+                    )
+                },
+                onEditReview = { existing ->
+                    viewingMatchedBook = null
+                    reviewEditorTarget = ReviewEditorTarget(
+                        bookId = existing.bookId ?: book.id,
+                        bookTitle = existing.bookTitle ?: book.title.ifBlank { book.fileName },
+                        authors = book.authors.ifEmpty { listOfNotNull(existing.authorName) },
+                        seriesName = existing.seriesName ?: book.series,
+                        initialType = existing.targetType,
+                        editingReview = existing
+                    )
+                },
+                onDeleteReview = { existing ->
+                    val plugin = reviewPlugin ?: return@MatchedReviewsDialog
+                    scope.launch {
+                        withContext(Dispatchers.IO) { plugin.deleteReview(existing.id) }
+                        reviewsVersion++
+                    }
+                },
+                onDismiss = { viewingMatchedBook = null }
+            )
+        }
+    }
+
+    reviewEditorTarget?.let { target ->
+        ReviewEditorDialog(
+            target = target,
+            tokens = tokens,
+            onSave = { record ->
+                val plugin = reviewPlugin ?: return@ReviewEditorDialog
+                scope.launch {
+                    withContext(Dispatchers.IO) { plugin.saveReview(record) }
+                    reviewEditorTarget = null
+                    reviewsVersion++
+                }
+            },
+            onDelete = target.editingReview?.let { existing ->
+                {
+                    val plugin = reviewPlugin ?: return@let
+                    scope.launch {
+                        withContext(Dispatchers.IO) { plugin.deleteReview(existing.id) }
+                        reviewEditorTarget = null
+                        reviewsVersion++
+                    }
+                }
+            },
+            onDismiss = { reviewEditorTarget = null }
         )
     }
 
@@ -668,6 +827,9 @@ private fun BookCard(
     item: LibraryBook,
     compact: Boolean,
     progressPercent: Int?,
+    matchedReviews: MatchedReviews,
+    tokens: ThemeTokens,
+    canReview: Boolean,
     textPrimary: Color,
     textSecondary: Color,
     surface: Color,
@@ -675,6 +837,8 @@ private fun BookCard(
     errorColor: Color,
     onClick: () -> Unit,
     onShowDetails: () -> Unit,
+    onLeaveReview: () -> Unit,
+    onViewReviews: () -> Unit,
     onShare: () -> Unit,
     onRequestDelete: () -> Unit
 ) {
@@ -763,6 +927,16 @@ private fun BookCard(
                 accent = accent
             )
         }
+
+        if (!matchedReviews.isEmpty) {
+            Spacer(modifier = Modifier.height(if (compact) 3.dp else 4.dp))
+            ReviewMatchBadge(
+                matched = matchedReviews,
+                tokens = tokens,
+                compact = true,
+                onClick = onViewReviews
+            )
+        }
         }
 
         BookContextMenu(
@@ -772,6 +946,7 @@ private fun BookCard(
             textSecondary = textSecondary,
             accent = accent,
             errorColor = errorColor,
+            canReview = canReview,
             onDismiss = { menuExpanded = false },
             onRead = {
                 menuExpanded = false
@@ -780,6 +955,10 @@ private fun BookCard(
             onShowDetails = {
                 menuExpanded = false
                 onShowDetails()
+            },
+            onLeaveReview = {
+                menuExpanded = false
+                onLeaveReview()
             },
             onShare = {
                 menuExpanded = false
@@ -798,6 +977,9 @@ private fun BookCard(
 private fun BookListRow(
     item: LibraryBook,
     progressPercent: Int?,
+    matchedReviews: MatchedReviews,
+    tokens: ThemeTokens,
+    canReview: Boolean,
     textPrimary: Color,
     textSecondary: Color,
     surface: Color,
@@ -805,6 +987,8 @@ private fun BookListRow(
     errorColor: Color,
     onClick: () -> Unit,
     onShowDetails: () -> Unit,
+    onLeaveReview: () -> Unit,
+    onViewReviews: () -> Unit,
     onShare: () -> Unit,
     onRequestDelete: () -> Unit
 ) {
@@ -896,6 +1080,15 @@ private fun BookListRow(
                     accent = accent
                 )
             }
+            if (!matchedReviews.isEmpty) {
+                Spacer(Modifier.height(4.dp))
+                ReviewMatchBadge(
+                    matched = matchedReviews,
+                    tokens = tokens,
+                    compact = false,
+                    onClick = onViewReviews
+                )
+            }
         }
         }
 
@@ -906,6 +1099,7 @@ private fun BookListRow(
             textSecondary = textSecondary,
             accent = accent,
             errorColor = errorColor,
+            canReview = canReview,
             onDismiss = { menuExpanded = false },
             onRead = {
                 menuExpanded = false
@@ -914,6 +1108,10 @@ private fun BookListRow(
             onShowDetails = {
                 menuExpanded = false
                 onShowDetails()
+            },
+            onLeaveReview = {
+                menuExpanded = false
+                onLeaveReview()
             },
             onShare = {
                 menuExpanded = false
@@ -935,9 +1133,11 @@ private fun BookContextMenu(
     textSecondary: Color,
     accent: Color,
     errorColor: Color,
+    canReview: Boolean,
     onDismiss: () -> Unit,
     onRead: () -> Unit,
     onShowDetails: () -> Unit,
+    onLeaveReview: () -> Unit,
     onShare: () -> Unit,
     onRequestDelete: () -> Unit
 ) {
@@ -966,14 +1166,14 @@ private fun BookContextMenu(
             onClick = onShowDetails
         )
         DropdownMenuItem(
-            enabled = false,
+            enabled = canReview,
             text = {
                 Text(
                     text = stringResource(R.string.shelf_book_review),
-                    color = textSecondary.copy(alpha = 0.45f)
+                    color = if (canReview) textPrimary else textSecondary.copy(alpha = 0.45f)
                 )
             },
-            onClick = {}
+            onClick = onLeaveReview
         )
         DropdownMenuItem(
             text = {
@@ -1000,11 +1200,17 @@ private fun BookContextMenu(
 private fun BookDetailsDialog(
     book: LibraryBook,
     progressPercent: Int?,
+    matchedReviews: MatchedReviews,
+    canReview: Boolean,
+    tokens: ThemeTokens,
     surface: Color,
     textPrimary: Color,
     textSecondary: Color,
     accent: Color,
     onRead: () -> Unit,
+    onAddReview: () -> Unit,
+    onEditReview: (ReviewRecord) -> Unit,
+    onDeleteReview: (ReviewRecord) -> Unit,
     onDismiss: () -> Unit
 ) {
     val coverBitmap = rememberCoverBitmap(book.coverPath, maxDimPx = 540)
@@ -1113,6 +1319,16 @@ private fun BookDetailsDialog(
                     labelColor = textSecondary,
                     valueColor = textSecondary
                 )
+
+                if (canReview) {
+                    MatchedReviewsSection(
+                        matched = matchedReviews,
+                        tokens = tokens,
+                        onAddReview = onAddReview,
+                        onEditReview = onEditReview,
+                        onDeleteReview = onDeleteReview
+                    )
+                }
             }
         },
         confirmButton = {

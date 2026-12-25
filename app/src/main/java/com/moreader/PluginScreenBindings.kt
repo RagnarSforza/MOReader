@@ -8,4 +8,11 @@ fun createPluginScreenRegistry(): PluginScreenRegistry = PluginScreenRegistry().
     ) { ctx ->
         OpdsScreen(ctx)
     }
+    register(
+        routeId = "reviews",
+        menuTitleKey = "menu_reviews",
+        titleResId = R.string.menu_reviews
+    ) { ctx ->
+        ReviewsScreen(ctx)
+    }
 }

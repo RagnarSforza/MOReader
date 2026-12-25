@@ -5,8 +5,13 @@ class PluginHost : PluginContext {
     private val themes = mutableMapOf<String, ThemeProvider>()
     private val parsers = mutableListOf<FormatParser>()
     private val reviewStorages = mutableListOf<ReviewStorage>()
+    private val storages = mutableMapOf<String, StoragePlugin>()
+    private val reviewPlugins = mutableListOf<ReviewPlugin>()
     private val catalogs = mutableListOf<CatalogPlugin>()
     private val listeners = mutableListOf<(CoreEvent) -> Unit>()
+
+    @Volatile
+    var preferredStorageDriver: String? = null
 
     fun loadPlugin(plugin: ReaderPlugin) {
         if (plugins.containsKey(plugin.id)) return
@@ -20,6 +25,8 @@ class PluginHost : PluginContext {
         if (removed is FormatParser) parsers.remove(removed)
         if (removed is ThemeProvider) themes.remove(removed.themeId)
         if (removed is ReviewStorage) reviewStorages.remove(removed)
+        if (removed is StoragePlugin) storages.remove(removed.driverId)
+        if (removed is ReviewPlugin) reviewPlugins.remove(removed)
         removed.onUnload()
     }
 
@@ -35,8 +42,24 @@ class PluginHost : PluginContext {
         reviewStorages.add(storage)
     }
 
+    override fun registerStorage(storage: StoragePlugin) {
+        storages[storage.driverId] = storage
+    }
+
+    override fun registerReviewPlugin(plugin: ReviewPlugin) {
+        if (plugin !in reviewPlugins) reviewPlugins.add(plugin)
+    }
+
     override fun registerCatalog(catalog: CatalogPlugin) {
         if (catalog !in catalogs) catalogs.add(catalog)
+    }
+
+    override fun getActiveStorage(driverId: String?): StoragePlugin? {
+        val requested = driverId?.takeIf { it.isNotBlank() } ?: preferredStorageDriver?.takeIf { it.isNotBlank() }
+        if (requested != null) {
+            storages[requested]?.let { return it }
+        }
+        return storages.values.firstOrNull()
     }
 
     override fun emit(event: CoreEvent) {
@@ -53,6 +76,9 @@ class PluginHost : PluginContext {
     fun getNavigablePlugin(routeId: String): NavigablePlugin? =
         getNavigablePlugins().firstOrNull { it.routeId == routeId }
     fun getCatalogPlugins(): List<CatalogPlugin> = catalogs.toList()
+    fun getStoragePlugins(): List<StoragePlugin> = storages.values.toList()
+    fun getActiveReviewPlugin(): ReviewPlugin? = reviewPlugins.firstOrNull()
+    fun getReviewPlugins(): List<ReviewPlugin> = reviewPlugins.toList()
 
     fun getTheme(id: String): ThemeProvider? = themes[id]
     fun getAllThemes(): List<ThemeProvider> = themes.values.toList()

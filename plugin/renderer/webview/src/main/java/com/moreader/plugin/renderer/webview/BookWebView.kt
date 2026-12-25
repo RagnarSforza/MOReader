@@ -1,18 +1,14 @@
 package com.moreader.plugin.renderer.webview
 
-import android.animation.Animator
-import android.animation.AnimatorListenerAdapter
-import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.content.Context
-import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.view.MotionEvent
+import android.view.VelocityTracker
 import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
-import android.view.animation.DecelerateInterpolator
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -23,34 +19,44 @@ import com.moreader.core.ReaderCssCodec
 import com.moreader.core.ThemeTokens
 import java.io.ByteArrayInputStream
 import kotlin.math.abs
-import androidx.core.graphics.createBitmap
 
 @SuppressLint("SetJavaScriptEnabled")
 class BookWebView(context: Context) : WebView(context) {
 
     private var document: BookDocument? = null
     private var theme: ThemeTokens? = null
-    private var currentChapterIndex: Int = 0
-    private var isChapterLoading: Boolean = false
+    internal var currentChapterIndex: Int = -1
+        private set
+    internal var isChapterLoading: Boolean = false
+        private set
     private var pendingJumpToLastPage: Boolean = false
     private var pendingStartPage: Int = 0
+    private var pendingInitialLoad: Triple<Int, Boolean, Int>? = null
+    internal var hostedInReaderPager: Boolean = false
+    internal var isBackgroundSlot: Boolean = false
+
     var onBottomCenterTap: (() -> Unit)? = null
     var onPositionChanged: ((chapterIndex: Int, pageIndex: Int, totalPagesInChapter: Int) -> Unit)? = null
+    var onInternalChapterLink: ((chapterIndex: Int) -> Unit)? = null
+    var onChapterReady: ((chapterIndex: Int, pageIndex: Int, totalPagesInChapter: Int) -> Unit)? = null
     var brightnessSwipeEnabled: Boolean = false
     var onBrightnessDragStart: (() -> Unit)? = null
     var onBrightnessDelta: ((deltaFraction: Float) -> Unit)? = null
     var onBrightnessDragEnd: (() -> Unit)? = null
 
     // Синхронизируется с window.__moreader
-    private var currentPage: Int = 0
-    private var totalPages: Int = 1
+    internal var currentPage: Int = 0
+        private set
+    internal var totalPages: Int = 1
+        private set
 
-    // Состояние плавного свайпа и анимации
-    private val touchSlop: Float = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+    // Жесты при автономном использовании (вне BookReaderView)
+    private val viewConfig = ViewConfiguration.get(context)
+    private val touchSlop: Float = viewConfig.scaledTouchSlop.toFloat()
+    private val minFlingVelocity: Float = viewConfig.scaledMinimumFlingVelocity.toFloat()
     private val minBrightnessEdgePx: Float = 56f * resources.displayMetrics.density
-    private val snapshotPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val bgPaint = Paint()
-    private var pageSnapshot: Bitmap? = null
+    private var velocityTracker: VelocityTracker? = null
     private var downX: Float = 0f
     private var downY: Float = 0f
     private var dragOffsetX: Float = 0f
@@ -58,8 +64,6 @@ class BookWebView(context: Context) : WebView(context) {
     private var isAdjustingBrightness: Boolean = false
     private var lastBrightnessY: Float = 0f
     private var dragDirection: Int = 0 // 1 = вперёд (палец влево), -1 = назад (палец вправо)
-    private var shiftedInChapter: Boolean = false
-    private var activeAnimator: ValueAnimator? = null
 
     init {
         // Без MATCH_PARENT Compose AndroidView отдаёт WRAP_CONTENT, из-за чего в Chromium 100vh == 0px
@@ -87,14 +91,14 @@ class BookWebView(context: Context) : WebView(context) {
                 val encodedPath = url.encodedPath?.trimStart('/') ?: ""
                 val resourcesMap = document?.resources
                 val res = resourcesMap?.get(decodedPath) ?: resourcesMap?.get(encodedPath)
-                ?: return WebResourceResponse(
-                    "text/plain",
-                    "UTF-8",
-                    404,
-                    "Not Found",
-                    null,
-                    ByteArrayInputStream(ByteArray(0))
-                )
+                    ?: return WebResourceResponse(
+                        "text/plain",
+                        "UTF-8",
+                        404,
+                        "Not Found",
+                        null,
+                        ByteArrayInputStream(ByteArray(0))
+                    )
 
                 val mimeType = res.mimeType.substringBefore(';').trim().ifEmpty { "application/octet-stream" }
                 return WebResourceResponse(mimeType, "UTF-8", ByteArrayInputStream(res.bytes))
@@ -106,21 +110,26 @@ class BookWebView(context: Context) : WebView(context) {
                     val path = url.path?.trimStart('/') ?: return true
                     val targetIndex = document?.chapters?.indexOfFirst { it.id == path } ?: -1
                     if (targetIndex >= 0) {
-                        loadChapter(targetIndex)
+                        val handler = onInternalChapterLink
+                        if (handler != null) {
+                            handler(targetIndex)
+                        } else {
+                            loadChapter(targetIndex)
+                        }
                     }
                 }
                 return true
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
-                isChapterLoading = false
-                invalidate()
                 val goToLast = pendingJumpToLastPage
                 val startPage = pendingStartPage
                 pendingJumpToLastPage = false
                 pendingStartPage = 0
                 evaluateJavascript("window.__moreader ? window.__moreader.init($goToLast, $startPage) : '';") { result ->
-                    syncPageState(result)
+                    isChapterLoading = false
+                    syncPageState(result, notifyPosition = !isBackgroundSlot)
+                    onChapterReady?.invoke(currentChapterIndex, currentPage, totalPages)
                     invalidate()
                 }
             }
@@ -140,16 +149,32 @@ class BookWebView(context: Context) : WebView(context) {
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        if (w > 0 && h > 0 && (w != oldw || h != oldh)) {
-            evaluateJavascript("window.__moreader ? window.__moreader.relayout() : '';") { result ->
-                syncPageState(result)
+        if (w > 0 && h > 0) {
+            val pending = pendingInitialLoad
+            if (pending != null) {
+                pendingInitialLoad = null
+                loadChapter(pending.first, jumpToLastPage = pending.second, startPage = pending.third)
+                return
+            }
+            if (w != oldw || h != oldh) {
+                evaluateJavascript("window.__moreader ? window.__moreader.relayout() : '';") { result ->
+                    syncPageState(result, notifyPosition = !isBackgroundSlot)
+                    invalidate()
+                }
             }
         }
     }
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (isChapterLoading || activeAnimator?.isRunning == true) return true
+        // Когда слот управляется BookReaderView, все жесты перелистывания/яркости обрабатывает контейнер
+        if (hostedInReaderPager) return false
+        if (isChapterLoading) return true
+
+        if (velocityTracker == null) {
+            velocityTracker = VelocityTracker.obtain()
+        }
+        velocityTracker?.addMovement(event)
 
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
@@ -160,7 +185,6 @@ class BookWebView(context: Context) : WebView(context) {
                 lastBrightnessY = event.y
                 dragDirection = 0
                 dragOffsetX = 0f
-                shiftedInChapter = false
             }
 
             MotionEvent.ACTION_MOVE -> {
@@ -181,11 +205,9 @@ class BookWebView(context: Context) : WebView(context) {
                     } else if (abs(dx) > touchSlop && abs(dx) > abs(dy)) {
                         val dir = if (dx < 0) 1 else -1
                         if (!canMove(dir)) return true
-
                         parent?.requestDisallowInterceptTouchEvent(true)
                         isDragging = true
                         dragDirection = dir
-                        prepareTransition(dir)
                     }
                 }
 
@@ -197,24 +219,47 @@ class BookWebView(context: Context) : WebView(context) {
                         onBrightnessDelta?.invoke(stepDelta)
                     }
                 } else if (isDragging) {
-                    val w = width.toFloat()
+                    val w = width.toFloat().coerceAtLeast(1f)
                     dragOffsetX = if (dragDirection == 1) {
                         dx.coerceIn(-w, 0f)
                     } else {
                         dx.coerceIn(0f, w)
                     }
-                    invalidate()
+                    if (canMoveInChapter(dragDirection)) {
+                        setDragFraction(dragOffsetX / w)
+                    }
                 }
             }
 
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                val vx = velocityTracker?.let { vt ->
+                    vt.computeCurrentVelocity(1000)
+                    vt.xVelocity
+                } ?: 0f
+                recycleVelocityTracker()
+
                 if (isAdjustingBrightness) {
                     isAdjustingBrightness = false
                     onBrightnessDragEnd?.invoke()
                 } else if (isDragging) {
-                    val threshold = width * 0.25f
-                    val shouldCommit = event.actionMasked == MotionEvent.ACTION_UP && abs(dragOffsetX) >= threshold
-                    finishTransition(shouldCommit)
+                    val w = width.toFloat().coerceAtLeast(1f)
+                    val isFlingCommit = (dragDirection == 1 && vx < -minFlingVelocity) ||
+                        (dragDirection == -1 && vx > minFlingVelocity)
+                    val commit = event.actionMasked == MotionEvent.ACTION_UP &&
+                        (abs(dragOffsetX) >= w * 0.2f || isFlingCommit)
+
+                    if (canMoveInChapter(dragDirection)) {
+                        val target = if (commit) currentPage + dragDirection else currentPage
+                        animateToPageInChapter(target, durationMs = PAGE_TURN_DURATION_MS)
+                    } else if (commit) {
+                        loadChapter(
+                            index = currentChapterIndex + dragDirection,
+                            jumpToLastPage = dragDirection == -1
+                        )
+                    }
+                    isDragging = false
+                    dragOffsetX = 0f
+                    dragDirection = 0
                 } else if (
                     event.actionMasked == MotionEvent.ACTION_UP &&
                     abs(event.x - downX) < touchSlop &&
@@ -223,38 +268,23 @@ class BookWebView(context: Context) : WebView(context) {
                     val w = width.toFloat()
                     val h = height.toFloat()
                     when {
-                        event.x > w * 0.7f -> animateTapTurn(1)
-                        event.x < w * 0.3f -> animateTapTurn(-1)
+                        event.x > w * 0.7f -> nextPage()
+                        event.x < w * 0.3f -> prevPage()
                         event.y >= h * 0.72f -> onBottomCenterTap?.invoke()
                     }
                 }
             }
         }
 
-        // Блокируем нативный скролл браузера, листаем строго постранично
         return true
     }
 
     override fun dispatchDraw(canvas: Canvas) {
         super.dispatchDraw(canvas)
-
         // Пока грузится новая глава, прячем старую за фоном, чтобы не мигала
         if (isChapterLoading) {
             canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), bgPaint)
-            return
         }
-
-        val bmp = pageSnapshot ?: return
-        val w = width.toFloat().coerceAtLeast(1f)
-        val progress = (abs(dragOffsetX) / w).coerceIn(0f, 1f)
-
-        // На стыке глав под снимком рисуем чистый фон, а не дубль той же страницы
-        if (!shiftedInChapter) {
-            canvas.drawRect(0f, 0f, w, height.toFloat(), bgPaint)
-        }
-
-        snapshotPaint.alpha = ((1f - progress) * 255).toInt()
-        canvas.drawBitmap(bmp, dragOffsetX, 0f, snapshotPaint)
     }
 
     fun openBook(
@@ -267,7 +297,42 @@ class BookWebView(context: Context) : WebView(context) {
         theme = tokens
         applyTheme(tokens)
         val safeChapter = if (doc.chapters.isEmpty()) 0 else startChapter.coerceIn(0, doc.chapters.lastIndex)
-        loadChapter(safeChapter, jumpToLastPage = false, startPage = startPage.coerceAtLeast(0))
+        val safeStartPage = startPage.coerceAtLeast(0)
+        scheduleChapterLoad(safeChapter, jumpToLastPage = false, startPage = safeStartPage)
+    }
+
+    internal fun bindContext(doc: BookDocument, tokens: ThemeTokens) {
+        document = doc
+        theme = tokens
+        applyTheme(tokens)
+    }
+
+    internal fun scheduleChapterLoad(index: Int, jumpToLastPage: Boolean = false, startPage: Int = 0) {
+        val doc = document ?: return
+        if (index !in doc.chapters.indices) return
+        val safeStart = if (jumpToLastPage) 0 else startPage.coerceAtLeast(0)
+        if (width > 0 && height > 0) {
+            pendingInitialLoad = null
+            loadChapter(index, jumpToLastPage = jumpToLastPage, startPage = safeStart)
+        } else {
+            pendingInitialLoad = Triple(index, jumpToLastPage, safeStart)
+            post {
+                val pending = pendingInitialLoad ?: return@post
+                if (width > 0 && height > 0) {
+                    pendingInitialLoad = null
+                    loadChapter(pending.first, jumpToLastPage = pending.second, startPage = pending.third)
+                }
+            }
+        }
+    }
+
+    internal fun clearSlot() {
+        pendingInitialLoad = null
+        currentChapterIndex = -1
+        currentPage = 0
+        totalPages = 1
+        isChapterLoading = false
+        loadUrl("about:blank")
     }
 
     fun applyTheme(tokens: ThemeTokens) {
@@ -284,12 +349,9 @@ class BookWebView(context: Context) : WebView(context) {
         val tokens = theme ?: return
 
         if (index !in doc.chapters.indices) return
-        activeAnimator?.cancel()
-        clearSnapshot()
         dragOffsetX = 0f
         isDragging = false
         isAdjustingBrightness = false
-        shiftedInChapter = false
 
         currentChapterIndex = index
         currentPage = 0
@@ -303,7 +365,7 @@ class BookWebView(context: Context) : WebView(context) {
         val baseUrl = "https://book.local/${chapter.id}"
 
         loadDataWithBaseURL(baseUrl, html, "text/html", "UTF-8", null)
-        // Страховка от залипания чёрного оверлея загрузки, если WebView не прислал onPageFinished
+        // Страховка от залипания фонового оверлея загрузки, если WebView не прислал onPageFinished
         postDelayed({
             if (isChapterLoading) {
                 isChapterLoading = false
@@ -313,11 +375,52 @@ class BookWebView(context: Context) : WebView(context) {
     }
 
     fun nextPage() {
-        if (!isChapterLoading) animateTapTurn(1)
+        if (isChapterLoading) return
+        if (canMoveInChapter(1)) {
+            animateToPageInChapter(currentPage + 1, PAGE_TURN_DURATION_MS)
+        } else if (canMove(1)) {
+            loadChapter(currentChapterIndex + 1, jumpToLastPage = false, startPage = 0)
+        }
     }
 
     fun prevPage() {
-        if (!isChapterLoading) animateTapTurn(-1)
+        if (isChapterLoading) return
+        if (canMoveInChapter(-1)) {
+            animateToPageInChapter(currentPage - 1, PAGE_TURN_DURATION_MS)
+        } else if (canMove(-1)) {
+            loadChapter(currentChapterIndex - 1, jumpToLastPage = true)
+        }
+    }
+
+    internal fun canMoveInChapter(dir: Int): Boolean =
+        if (dir == 1) currentPage + 1 < totalPages else currentPage > 0
+
+    internal fun setDragFraction(fraction: Float) {
+        evaluateJavascript("window.__moreader && window.__moreader.setDrag($fraction);", null)
+    }
+
+    internal fun animateToPageInChapter(targetPage: Int, durationMs: Int = PAGE_TURN_DURATION_MS) {
+        val clamped = targetPage.coerceIn(0, (totalPages - 1).coerceAtLeast(0))
+        val changed = clamped != currentPage
+        currentPage = clamped
+        evaluateJavascript(
+            "window.__moreader ? window.__moreader.animateToPage($clamped, $durationMs) : '';"
+        ) { result ->
+            syncPageState(result, notifyPosition = false)
+        }
+        if (changed && !isBackgroundSlot) {
+            onPositionChanged?.invoke(currentChapterIndex, currentPage, totalPages)
+        }
+    }
+
+    internal fun jumpToEdgeImmediate(lastPage: Boolean) {
+        val target = if (lastPage) (totalPages - 1).coerceAtLeast(0) else 0
+        currentPage = target
+        evaluateJavascript(
+            "window.__moreader ? window.__moreader.animateToPage($target, 0) : '';"
+        ) { result ->
+            syncPageState(result, notifyPosition = false)
+        }
     }
 
     private fun canMove(dir: Int): Boolean {
@@ -329,93 +432,25 @@ class BookWebView(context: Context) : WebView(context) {
         }
     }
 
-    private fun prepareTransition(dir: Int) {
-        captureSnapshot()
-        val targetPage = currentPage + dir
-        if (targetPage in 0 until totalPages) {
-            jsGoToPage(targetPage)
-            shiftedInChapter = true
-        } else {
-            shiftedInChapter = false
-        }
-    }
-
-    private fun animateTapTurn(dir: Int) {
-        if (activeAnimator?.isRunning == true || !canMove(dir)) return
-        dragDirection = dir
-        dragOffsetX = 0f
-        prepareTransition(dir)
-        finishTransition(commit = true)
-    }
-
-    private fun finishTransition(commit: Boolean) {
-        val targetX = if (commit) -dragDirection * width.toFloat() else 0f
-        activeAnimator?.cancel()
-        activeAnimator = ValueAnimator.ofFloat(dragOffsetX, targetX).apply {
-            duration = 220L
-            interpolator = DecelerateInterpolator()
-            addUpdateListener {
-                dragOffsetX = it.animatedValue as Float
-                invalidate()
-            }
-            addListener(object : AnimatorListenerAdapter() {
-                override fun onAnimationEnd(animation: Animator) {
-                    if (commit) {
-                        if (shiftedInChapter) {
-                            currentPage += dragDirection
-                            onPositionChanged?.invoke(currentChapterIndex, currentPage, totalPages)
-                        } else {
-                            loadChapter(
-                                index = currentChapterIndex + dragDirection,
-                                jumpToLastPage = dragDirection == -1
-                            )
-                        }
-                    } else if (shiftedInChapter) {
-                        // Возврат: откатываем WebView обратно на исходную страницу
-                        jsGoToPage(currentPage)
-                    }
-                    clearSnapshot()
-                    dragOffsetX = 0f
-                    isDragging = false
-                    shiftedInChapter = false
-                    invalidate()
-                }
-            })
-            start()
-        }
-    }
-
-    private fun jsGoToPage(page: Int) {
-        evaluateJavascript("window.__moreader && window.__moreader.goToPage($page);", null)
-    }
-
-    private fun syncPageState(rawResult: String?) {
+    private fun syncPageState(rawResult: String?, notifyPosition: Boolean) {
         val parts = rawResult?.trim('"')?.split(':') ?: return
         if (parts.size == 2) {
             currentPage = parts[0].toIntOrNull() ?: currentPage
             totalPages = parts[1].toIntOrNull()?.coerceAtLeast(1) ?: totalPages
-            onPositionChanged?.invoke(currentChapterIndex, currentPage, totalPages)
+            if (notifyPosition && currentChapterIndex >= 0) {
+                onPositionChanged?.invoke(currentChapterIndex, currentPage, totalPages)
+            }
         }
     }
 
-    private fun captureSnapshot() {
-        if (width <= 0 || height <= 0) return
-        clearSnapshot()
-        val bmp = createBitmap(width, height)
-        val canvas = Canvas(bmp)
-        super.draw(canvas)
-        pageSnapshot = bmp
-    }
-
-    private fun clearSnapshot() {
-        pageSnapshot?.recycle()
-        pageSnapshot = null
+    private fun recycleVelocityTracker() {
+        velocityTracker?.recycle()
+        velocityTracker = null
     }
 
     override fun onDetachedFromWindow() {
-        activeAnimator?.cancel()
         isAdjustingBrightness = false
-        clearSnapshot()
+        recycleVelocityTracker()
         super.onDetachedFromWindow()
     }
 
@@ -457,6 +492,8 @@ class BookWebView(context: Context) : WebView(context) {
                     color: var(--reader-text, $fg) !important;
                     overflow-wrap: break-word;
                     word-wrap: break-word;
+                    will-change: transform;
+                    transform: translate3d(0, 0, 0);
                 }
                 a, a:link, a:visited {
                     color: var(--reader-link, $link) !important;
@@ -516,15 +553,19 @@ $themeCss
                         } else {
                             page = Math.min(page, totalPages - 1);
                         }
-                        applyPage();
+                        applyTransform(-page * pageWidth, 0);
                         return true;
                     }
 
-                    function applyPage() {
+                    function applyTransform(txPx, durationMs) {
                         var body = document.body;
-                        if (body) {
-                            body.style.transform = 'translateX(' + (-page * pageWidth) + 'px)';
+                        if (!body) return;
+                        if (durationMs > 0) {
+                            body.style.transition = 'transform ' + durationMs + 'ms cubic-bezier(0.22, 1, 0.36, 1)';
+                        } else {
+                            body.style.transition = 'none';
                         }
+                        body.style.transform = 'translate3d(' + txPx + 'px, 0, 0)';
                     }
 
                     function state() {
@@ -540,7 +581,7 @@ $themeCss
                                 } else if (typeof startPage === 'number' && startPage > 0) {
                                     page = Math.max(0, Math.min(totalPages - 1, startPage));
                                 }
-                                applyPage();
+                                applyTransform(-page * pageWidth, 0);
                             }
                             return state();
                         },
@@ -548,12 +589,19 @@ $themeCss
                             layout(true);
                             return state();
                         },
-                        goToPage: function(p) {
+                        setDrag: function(offsetFraction) {
+                            if (pageWidth <= 0) layout(false);
+                            applyTransform((-page + offsetFraction) * pageWidth, 0);
+                        },
+                        animateToPage: function(p, durationMs) {
                             if (pageWidth <= 0) layout(false);
                             userNavigated = true;
                             page = Math.max(0, Math.min(totalPages - 1, p));
-                            applyPage();
+                            applyTransform(-page * pageWidth, durationMs || 0);
                             return state();
+                        },
+                        goToPage: function(p) {
+                            return this.animateToPage(p, 0);
                         }
                     };
 
@@ -563,6 +611,9 @@ $themeCss
                             document.documentElement.lang = docLang;
                         }
                         window.__moreader.init($jumpToLastPage, $startPage);
+                    });
+                    window.addEventListener('load', function() {
+                        layout(true);
                     });
                     window.addEventListener('resize', function() {
                         layout(true);
@@ -582,4 +633,8 @@ $themeCss
     }
 
     private fun Long.toCssHex(): String = String.format("#%06X", this and 0xFFFFFF)
+
+    companion object {
+        const val PAGE_TURN_DURATION_MS = 220
+    }
 }

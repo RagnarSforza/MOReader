@@ -79,10 +79,14 @@ import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import com.moreader.core.CatalogPlugin
+import com.moreader.core.MatchedReviews
 import com.moreader.core.OpdsCatalog
 import com.moreader.core.OpdsEntry
 import com.moreader.core.OpdsFeed
 import com.moreader.core.OpdsLink
+import com.moreader.core.ReviewMatchQuery
+import com.moreader.core.ReviewRecord
+import com.moreader.core.ReviewTargetType
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -131,6 +135,46 @@ fun OpdsScreen(ctx: PluginScreenContext) {
     var dialogVerified by remember { mutableStateOf(false) }
     var catalogToDelete by remember { mutableStateOf<OpdsCatalog?>(null) }
     var downloadedActionTarget by remember { mutableStateOf<Pair<String, OpdsEntry>?>(null) }
+    val reviewPlugin = remember(ctx.host) { ctx.host.getActiveReviewPlugin() }
+    var reviewsVersion by remember { mutableIntStateOf(0) }
+    var matchedByEntryKey by remember { mutableStateOf<Map<String, MatchedReviews>>(emptyMap()) }
+    var reviewEditorTarget by remember { mutableStateOf<ReviewEditorTarget?>(null) }
+    var viewingMatchedDialog by remember { mutableStateOf<Pair<String, Pair<MatchedReviews, ReviewEditorTarget>>?>(null) }
+
+    // Подтягиваем отзывы (книга / серия / автор) для всех записей текущего OPDS-фида
+    LaunchedEffect(state.currentFeed, reviewPlugin, reviewsVersion) {
+        val feed = state.currentFeed
+        val plugin = reviewPlugin
+        if (feed == null || plugin == null) {
+            matchedByEntryKey = emptyMap()
+            return@LaunchedEffect
+        }
+        matchedByEntryKey = withContext(Dispatchers.IO) {
+            buildMap {
+                feed.entries.forEachIndexed { index, entry ->
+                    val key = opdsEntryKey(entry, index)
+                    val query = if (entry.acquisitionLinks.isNotEmpty()) {
+                        val [hintSeries, _] = extractSeriesHint(entry)
+                        ReviewMatchQuery(
+                            bookTitle = entry.title,
+                            authors = entry.authors,
+                            seriesName = hintSeries
+                        )
+                    } else {
+                        val title = entry.title.trim()
+                        ReviewMatchQuery(
+                            authors = listOfNotNull(title.ifBlank { null }),
+                            seriesName = title.ifBlank { null }
+                        )
+                    }
+                    val matched = plugin.findMatchingReviews(query)
+                    if (!matched.isEmpty) {
+                        put(key, matched)
+                    }
+                }
+            }
+        }
+    }
 
     // Синхронизируем историю скачанных книг и сопоставляем текущий фид с уже имеющимися на полке книгами
     LaunchedEffect(state.currentFeed) {
@@ -466,62 +510,98 @@ fun OpdsScreen(ctx: PluginScreenContext) {
     }
 
     @SuppressLint("LocalContextGetResourceValueCall")
-    fun openDownloadedBook(entryKey: String) {
+    fun openDownloadedBook(entryKey: String, fallbackEntry: OpdsEntry? = null) {
         if (state.isBusyDownloading) return
         scope.launch {
-            val record = withContext(Dispatchers.IO) { historyStore.findByKey(entryKey) }
-            if (record == null) {
+            val resolved = withContext(Dispatchers.IO) {
+                val fromHistory = historyStore.findByKey(entryKey)
+                if (fromHistory != null) {
+                    val libId = libraryStore.loadAll().firstOrNull { it.fileUri == fromHistory.savedUri }?.id
+                    Triple(fromHistory.savedUri, fromHistory.fileName, libId)
+                } else if (fallbackEntry != null) {
+                    val match = libraryStore.findByTitleAndAuthors(fallbackEntry.title, fallbackEntry.authors)
+                    if (match != null && BookDownloader.isReadableUri(context, match.fileUri)) {
+                        historyStore.record(
+                            DownloadedOpdsRecord(
+                                entryKey = entryKey,
+                                catalogUrl = state.navStack.firstOrNull()?.url.orEmpty(),
+                                feedUrl = state.currentUrl.orEmpty(),
+                                title = fallbackEntry.title,
+                                fileName = match.fileName,
+                                savedUri = match.fileUri
+                            )
+                        )
+                        Triple(match.fileUri, match.fileName, match.id)
+                    } else {
+                        null
+                    }
+                } else {
+                    null
+                }
+            }
+            if (resolved == null) {
                 state = state.copy(
                     downloadedEntryKeys = state.downloadedEntryKeys - entryKey,
-                    statusMessage = context.getString(R.string.err_file_not_found)
+                    statusMessage = context.getString(R.string.err_file_not_found),
+                    statusIsError = true
                 )
                 return@launch
             }
-            val parser = ctx.host.getParserForFile(record.fileName)
+            val [savedUri, fileName, knownLibraryId] = resolved
+            val parser = ctx.host.getParserForFile(fileName)
             if (parser == null) {
                 state = state.copy(
-                    statusMessage = context.getString(R.string.err_unsupported_format, record.fileName)
+                    statusMessage = context.getString(R.string.err_unsupported_format, fileName),
+                    statusIsError = true
                 )
                 return@launch
             }
-            state = state.copy(downloadingEntryId = entryKey, statusMessage = null)
+            state = state.copy(downloadingEntryId = entryKey, statusMessage = null, statusIsError = false)
             val parsed = try {
-                val bytes = BookDownloader.readSavedBytes(context, record.savedUri)
+                val bytes = BookDownloader.readSavedBytes(context, savedUri)
                 if (bytes == null) {
                     withContext(Dispatchers.IO) { historyStore.removeByKey(entryKey) }
                     state = state.copy(
                         downloadingEntryId = null,
                         downloadedEntryKeys = state.downloadedEntryKeys - entryKey,
-                        statusMessage = context.getString(R.string.err_file_not_found)
+                        statusMessage = context.getString(R.string.err_file_not_found),
+                        statusIsError = true
                     )
                     return@launch
                 }
                 if (bytes.isEmpty()) {
                     state = state.copy(
                         downloadingEntryId = null,
-                        statusMessage = context.getString(R.string.err_empty_file)
+                        statusMessage = context.getString(R.string.err_empty_file),
+                        statusIsError = true
                     )
                     return@launch
                 }
-                val doc = withContext(Dispatchers.IO) { parser.parse(bytes) }
+                val [doc, bookId] = withContext(Dispatchers.IO) {
+                    val parsedDoc = parser.parse(bytes)
+                    val id = knownLibraryId?.takeIf { it.isNotBlank() } ?: parsedDoc.contentHash()
+                    parsedDoc to id
+                }
                 if (doc.chapters.isEmpty() || doc.chapters.all { it.htmlBody.isBlank() }) {
                     state = state.copy(
                         downloadingEntryId = null,
-                        statusMessage = context.getString(R.string.err_book_empty_content)
+                        statusMessage = context.getString(R.string.err_book_empty_content),
+                        statusIsError = true
                     )
                     return@launch
                 }
                 Result.success(
                     ShelfBook(
-                        fileName = record.fileName,
+                        fileName = fileName,
                         document = doc,
-                        fileUri = record.savedUri
+                        bookId = bookId,
+                        fileUri = savedUri
                     )
                 )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
-                Log.e("OpdsScreen", "Failed to open downloaded book '${record.fileName}'", e)
+                Log.e("OpdsScreen", "Failed to open downloaded book '$fileName'", e)
                 Result.failure(e)
             }
             state = state.copy(downloadingEntryId = null)
@@ -529,7 +609,8 @@ fun OpdsScreen(ctx: PluginScreenContext) {
                 ctx.onOpenBook(book)
             }.onFailure { err ->
                 state = state.copy(
-                    statusMessage = context.getString(R.string.opds_status_error, ErrorLocalizer.format(context, err))
+                    statusMessage = context.getString(R.string.opds_status_error, ErrorLocalizer.format(context, err)),
+                    statusIsError = true
                 )
             }
         }
@@ -719,8 +800,12 @@ fun OpdsScreen(ctx: PluginScreenContext) {
                     )
                 }
             )
-        } else if (state.openedBook == null && notif.canShowDownloadInfo) {
+        } else if (
+            state.statusMessage != null &&
+            ((state.statusIsError && notif.canShowErrors) || (state.openedBook == null && notif.canShowDownloadInfo))
+        ) {
             state.statusMessage?.let { msg ->
+                val bannerColor = if (state.statusIsError) errorColor else accent
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -728,24 +813,24 @@ fun OpdsScreen(ctx: PluginScreenContext) {
                         .fillMaxWidth()
                         .padding(bottom = 8.dp)
                         .clip(RoundedCornerShape(8.dp))
-                        .background(accent.copy(alpha = 0.14f))
-                        .border(1.dp, accent.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
+                        .background(bannerColor.copy(alpha = 0.14f))
+                        .border(1.dp, bannerColor.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
                         .padding(horizontal = 12.dp, vertical = 8.dp)
                 ) {
                     Text(
                         text = msg,
                         color = fg,
                         fontSize = 13.sp,
-                        maxLines = 2,
+                        maxLines = 3,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f).padding(end = 8.dp)
                     )
                     Text(
                         text = "✕",
-                        color = fgSecondary,
+                        color = if (state.statusIsError) errorColor else fgSecondary,
                         fontSize = 14.sp,
                         modifier = Modifier
-                            .clickable { state = state.copy(statusMessage = null) }
+                            .clickable { state = state.copy(statusMessage = null, statusIsError = false) }
                             .padding(4.dp)
                     )
                 }
@@ -774,18 +859,46 @@ fun OpdsScreen(ctx: PluginScreenContext) {
             )
         } else if (state.openedBook != null) {
             val [bookKey, bookEntry] = state.openedBook!!
+            val [hintSeries, _] = extractSeriesHint(bookEntry)
+            val bookMatched = matchedByEntryKey[bookKey] ?: MatchedReviews()
             OpdsBookDetailView(
                 entryKey = bookKey,
                 entry = bookEntry,
                 state = state,
                 ctx = ctx,
+                matchedReviews = bookMatched,
+                canReview = reviewPlugin != null,
                 bg = bg,
                 fg = fg,
                 fgSecondary = fgSecondary,
                 accent = accent,
                 onDownload = { link -> downloadSingle(bookEntry, bookKey, explicitLink = link) },
-                onRead = { openDownloadedBook(bookKey) },
+                onRead = { openDownloadedBook(bookKey, fallbackEntry = bookEntry) },
                 onDelete = { deleteDownloadedBook(bookKey) },
+                onAddReview = {
+                    reviewEditorTarget = ReviewEditorTarget(
+                        bookTitle = bookEntry.title,
+                        authors = bookEntry.authors,
+                        seriesName = hintSeries
+                    )
+                },
+                onEditReview = { existing ->
+                    reviewEditorTarget = ReviewEditorTarget(
+                        bookId = existing.bookId,
+                        bookTitle = existing.bookTitle ?: bookEntry.title,
+                        authors = bookEntry.authors.ifEmpty { listOfNotNull(existing.authorName) },
+                        seriesName = existing.seriesName ?: hintSeries,
+                        initialType = existing.targetType,
+                        editingReview = existing
+                    )
+                },
+                onDeleteReview = { existing ->
+                    val plugin = reviewPlugin ?: return@OpdsBookDetailView
+                    scope.launch {
+                        withContext(Dispatchers.IO) { plugin.deleteReview(existing.id) }
+                        reviewsVersion++
+                    }
+                },
                 onOpenRelated = { link ->
                     val label = link.title?.ifBlank { null } ?: bookEntry.authors.firstOrNull() ?: link.href
                     openSubFeed(link.href, label)
@@ -835,6 +948,7 @@ fun OpdsScreen(ctx: PluginScreenContext) {
                             feed = state.currentFeed!!,
                             state = state,
                             ctx = ctx,
+                            matchedByEntryKey = matchedByEntryKey,
                             fg = fg,
                             fgSecondary = fgSecondary,
                             accent = accent,
@@ -845,6 +959,29 @@ fun OpdsScreen(ctx: PluginScreenContext) {
                             onDownloadSingle = { entry, key -> downloadSingle(entry, key) },
                             onDownloadedBookAction = { entry, key ->
                                 downloadedActionTarget = key to entry
+                            },
+                            onViewMatchedReviews = { entry, matched ->
+                                val isBookEntry = entry.acquisitionLinks.isNotEmpty()
+                                val [hintSeries, _] = extractSeriesHint(entry)
+                                val editor = if (isBookEntry) {
+                                    ReviewEditorTarget(
+                                        bookTitle = entry.title,
+                                        authors = entry.authors,
+                                        seriesName = hintSeries
+                                    )
+                                } else {
+                                    val defaultType = if (matched.seriesReviews.isNotEmpty()) {
+                                        ReviewTargetType.SERIES
+                                    } else {
+                                        ReviewTargetType.AUTHOR
+                                    }
+                                    ReviewEditorTarget(
+                                        authors = listOf(entry.title),
+                                        seriesName = entry.title,
+                                        initialType = defaultType
+                                    )
+                                }
+                                viewingMatchedDialog = entry.title.ifBlank { context.getString(R.string.opds_untitled) } to (matched to editor)
                             },
                             onToggleFlag = { key ->
                                 val next = if (key in state.selectedEntryIds) {
@@ -1156,7 +1293,7 @@ fun OpdsScreen(ctx: PluginScreenContext) {
                 TextButton(
                     onClick = {
                         downloadedActionTarget = null
-                        openDownloadedBook(targetKey)
+                        openDownloadedBook(targetKey, fallbackEntry = targetEntry)
                     }
                 ) { Text(stringResource(R.string.action_read)) }
             },
@@ -1173,6 +1310,61 @@ fun OpdsScreen(ctx: PluginScreenContext) {
                     }
                 }
             }
+        )
+    }
+
+    viewingMatchedDialog?.let { [dialogTitle, payload] ->
+        val [matched, editor] = payload
+        MatchedReviewsDialog(
+            title = dialogTitle,
+            matched = matched,
+            tokens = ctx.tokens,
+            onAddReview = {
+                viewingMatchedDialog = null
+                reviewEditorTarget = editor
+            },
+            onEditReview = { existing ->
+                viewingMatchedDialog = null
+                reviewEditorTarget = editor.copy(
+                    initialType = existing.targetType,
+                    editingReview = existing
+                )
+            },
+            onDeleteReview = { existing ->
+                val plugin = reviewPlugin ?: return@MatchedReviewsDialog
+                scope.launch {
+                    withContext(Dispatchers.IO) { plugin.deleteReview(existing.id) }
+                    viewingMatchedDialog = null
+                    reviewsVersion++
+                }
+            },
+            onDismiss = { viewingMatchedDialog = null }
+        )
+    }
+
+    reviewEditorTarget?.let { target ->
+        ReviewEditorDialog(
+            target = target,
+            tokens = ctx.tokens,
+            onSave = { record ->
+                val plugin = reviewPlugin ?: return@ReviewEditorDialog
+                scope.launch {
+                    withContext(Dispatchers.IO) { plugin.saveReview(record) }
+                    reviewEditorTarget = null
+                    reviewsVersion++
+                }
+            },
+            onDelete = target.editingReview?.let { existing ->
+                {
+                    val plugin = reviewPlugin ?: return@let
+                    scope.launch {
+                        withContext(Dispatchers.IO) { plugin.deleteReview(existing.id) }
+                        reviewEditorTarget = null
+                        reviewsVersion++
+                    }
+                }
+            },
+            onDismiss = { reviewEditorTarget = null }
         )
     }
 }
@@ -1290,6 +1482,7 @@ private fun OpdsFeedList(
     feed: OpdsFeed,
     state: OpdsUiState,
     ctx: PluginScreenContext,
+    matchedByEntryKey: Map<String, MatchedReviews>,
     fg: Color,
     fgSecondary: Color,
     accent: Color,
@@ -1297,6 +1490,7 @@ private fun OpdsFeedList(
     onOpenBookDetail: (String, OpdsEntry) -> Unit,
     onDownloadSingle: (OpdsEntry, String) -> Unit,
     onDownloadedBookAction: (OpdsEntry, String) -> Unit,
+    onViewMatchedReviews: (OpdsEntry, MatchedReviews) -> Unit,
     onToggleFlag: (String) -> Unit,
     onStartSelection: (String) -> Unit
 ) {
@@ -1416,6 +1610,17 @@ private fun OpdsFeedList(
                             fontSize = 12.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    val matchedReviews = matchedByEntryKey[key]
+                    if (matchedReviews != null && !matchedReviews.isEmpty) {
+                        Spacer(Modifier.height(4.dp))
+                        ReviewMatchBadge(
+                            matched = matchedReviews,
+                            tokens = ctx.tokens,
+                            compact = true,
+                            onClick = { onViewMatchedReviews(entry, matchedReviews) }
                         )
                     }
 
@@ -1566,6 +1771,8 @@ private fun OpdsBookDetailView(
     entry: OpdsEntry,
     state: OpdsUiState,
     ctx: PluginScreenContext,
+    matchedReviews: MatchedReviews,
+    canReview: Boolean,
     bg: Color,
     fg: Color,
     fgSecondary: Color,
@@ -1573,6 +1780,9 @@ private fun OpdsBookDetailView(
     onDownload: (OpdsLink) -> Unit,
     onRead: () -> Unit,
     onDelete: () -> Unit,
+    onAddReview: () -> Unit,
+    onEditReview: (ReviewRecord) -> Unit,
+    onDeleteReview: (ReviewRecord) -> Unit,
     onOpenRelated: (OpdsLink) -> Unit
 ) {
     val defaultLink = remember(entry) { BookDownloader.pickBestLink(entry, ctx.host) }
@@ -1841,6 +2051,17 @@ private fun OpdsBookDetailView(
                     )
                 }
             }
+        }
+
+        // 5. Совпавшие отзывы (книга / серия / автор)
+        if (canReview) {
+            MatchedReviewsSection(
+                matched = matchedReviews,
+                tokens = ctx.tokens,
+                onAddReview = onAddReview,
+                onEditReview = onEditReview,
+                onDeleteReview = onDeleteReview
+            )
         }
     }
 }
