@@ -73,6 +73,7 @@ class PersistenceAndSyncInstrumentedTest {
                 showStatusBar = true,
                 showActionBar = false,
                 brightnessSwipeEnabled = false,
+                customBrightness = 0.42f,
                 keepScreenOn = true
             ),
             library = LibrarySettings(
@@ -102,7 +103,7 @@ class PersistenceAndSyncInstrumentedTest {
         val loaded = store.load()
         assertEquals(expected, loaded)
 
-        // Migration: legacy root "Downloads"/"Download"/"Books" -> "Download/MOReader" and gridColumns clamping to 2..5
+        // Migration: legacy root "Downloads"/"Download"/"Books" -> "Download/MOReader", gridColumns clamping, and absent customBrightness -> null
         val legacyJson = """
             {
               "library": {
@@ -114,6 +115,7 @@ class PersistenceAndSyncInstrumentedTest {
         val migrated = store.importJson(legacyJson)
         assertEquals(listOf("Download/MOReader"), migrated.library.scanDirectories)
         assertEquals(5, migrated.library.gridColumns)
+        assertNull(migrated.appearance.customBrightness)
     }
 
     @Test

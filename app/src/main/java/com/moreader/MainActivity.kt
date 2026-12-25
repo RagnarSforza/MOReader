@@ -92,13 +92,31 @@ class MainActivity : ComponentActivity() {
     private val incomingBookUri = mutableStateOf<Uri?>(null)
     private var desiredShowStatusBar: Boolean = true
     private var desiredShowActionBar: Boolean = true
+    private var desiredWindowBrightness: Float? = null
+
+    private fun reapplyDesiredWindowBrightness() {
+        val target = desiredWindowBrightness
+        if (target != null) {
+            BrightnessController.applyWindowBrightness(window, target, force = true)
+        } else {
+            BrightnessController.resetWindowBrightness(window)
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        reapplyDesiredWindowBrightness()
+    }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus && (!desiredShowStatusBar || !desiredShowActionBar)) {
-            val controller = WindowCompat.getInsetsController(window, window.decorView)
-            if (!desiredShowStatusBar) controller.hide(WindowInsetsCompat.Type.statusBars())
-            if (!desiredShowActionBar) controller.hide(WindowInsetsCompat.Type.navigationBars())
+        if (hasFocus) {
+            reapplyDesiredWindowBrightness()
+            if (!desiredShowStatusBar || !desiredShowActionBar) {
+                val controller = WindowCompat.getInsetsController(window, window.decorView)
+                if (!desiredShowStatusBar) controller.hide(WindowInsetsCompat.Type.statusBars())
+                if (!desiredShowActionBar) controller.hide(WindowInsetsCompat.Type.navigationBars())
+            }
         }
     }
 
@@ -138,6 +156,13 @@ class MainActivity : ComponentActivity() {
         }
 
         val settingsStore = JsonSettingsStore(applicationContext)
+        val initialSettings = settingsStore.load()
+        desiredWindowBrightness = if (initialSettings.appearance.brightnessSwipeEnabled) {
+            initialSettings.appearance.customBrightness
+        } else {
+            null
+        }
+        reapplyDesiredWindowBrightness()
         val libraryStore = LibraryStore(applicationContext)
         val themeStore = ThemeStore(applicationContext)
         val progressStore = ReadingProgressStore(applicationContext)
@@ -155,7 +180,7 @@ class MainActivity : ComponentActivity() {
         val screenRegistry = createPluginScreenRegistry()
 
         setContent {
-            var settings by remember { mutableStateOf(settingsStore.load()) }
+            var settings by remember { mutableStateOf(initialSettings) }
             var themeRevision by remember { mutableIntStateOf(0) }
             val systemDark = isSystemInDarkTheme()
 
@@ -220,6 +245,7 @@ class MainActivity : ComponentActivity() {
                 val controller = WindowCompat.getInsetsController(window, window.decorView)
                 controller.isAppearanceLightStatusBars = !tokens.isDark
                 controller.isAppearanceLightNavigationBars = !tokens.isDark
+                reapplyDesiredWindowBrightness()
             }
 
             LaunchedEffect(shouldShowStatusBar, shouldShowActionBar) {
@@ -252,20 +278,54 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            var customWindowBrightness by remember { mutableStateOf<Float?>(null) }
+            var customWindowBrightness by remember { mutableStateOf(initialSettings.appearance.customBrightness) }
             var brightnessOverlayValue by remember { mutableStateOf<Float?>(null) }
             var isDraggingBrightness by remember { mutableStateOf(false) }
 
+            LaunchedEffect(settings.appearance.customBrightness) {
+                if (!isDraggingBrightness) {
+                    customWindowBrightness = settings.appearance.customBrightness
+                }
+            }
+
             LaunchedEffect(settings.appearance.brightnessSwipeEnabled, customWindowBrightness) {
                 if (!settings.appearance.brightnessSwipeEnabled) {
-                    customWindowBrightness = null
+                    desiredWindowBrightness = null
                     brightnessOverlayValue = null
                     isDraggingBrightness = false
                     BrightnessController.resetWindowBrightness(window)
                 } else {
-                    customWindowBrightness?.let {
-                        BrightnessController.applyWindowBrightness(window, it)
-                    }
+                    desiredWindowBrightness = customWindowBrightness
+                    reapplyDesiredWindowBrightness()
+                }
+            }
+
+            val handleBrightnessDragStart: () -> Unit = {
+                val base = customWindowBrightness
+                    ?: BrightnessController.resolveCurrentBrightness(window, this@MainActivity)
+                customWindowBrightness = base
+                desiredWindowBrightness = base
+                isDraggingBrightness = true
+                brightnessOverlayValue = base
+            }
+            val handleBrightnessDelta: (Float) -> Unit = { delta ->
+                val base = customWindowBrightness
+                    ?: BrightnessController.resolveCurrentBrightness(window, this@MainActivity)
+                val next = BrightnessController.applyDelta(base, delta)
+                customWindowBrightness = next
+                desiredWindowBrightness = next
+                BrightnessController.applyWindowBrightness(window, next)
+                brightnessOverlayValue = next
+            }
+            val handleBrightnessDragEnd: () -> Unit = {
+                isDraggingBrightness = false
+                val finalBrightness = customWindowBrightness
+                if (finalBrightness != null && settings.appearance.customBrightness != finalBrightness) {
+                    val updated = settings.copy(
+                        appearance = settings.appearance.copy(customBrightness = finalBrightness)
+                    )
+                    settings = updated
+                    settingsStore.save(updated)
                 }
             }
 
@@ -664,24 +724,9 @@ class MainActivity : ComponentActivity() {
                                                         keepScreenOn = settings.appearance.keepScreenOn
                                                         onBottomCenterTap = { toggleReaderOverlay() }
                                                         brightnessSwipeEnabled = settings.appearance.brightnessSwipeEnabled
-                                                        onBrightnessDragStart = {
-                                                            val base = customWindowBrightness
-                                                                ?: BrightnessController.resolveCurrentBrightness(window, this@MainActivity)
-                                                            customWindowBrightness = base
-                                                            isDraggingBrightness = true
-                                                            brightnessOverlayValue = base
-                                                        }
-                                                        onBrightnessDelta = { delta ->
-                                                            val base = customWindowBrightness
-                                                                ?: BrightnessController.resolveCurrentBrightness(window, this@MainActivity)
-                                                            val next = BrightnessController.applyDelta(base, delta)
-                                                            customWindowBrightness = next
-                                                            BrightnessController.applyWindowBrightness(window, next)
-                                                            brightnessOverlayValue = next
-                                                        }
-                                                        onBrightnessDragEnd = {
-                                                            isDraggingBrightness = false
-                                                        }
+                                                        onBrightnessDragStart = handleBrightnessDragStart
+                                                        onBrightnessDelta = handleBrightnessDelta
+                                                        onBrightnessDragEnd = handleBrightnessDragEnd
                                                         onPositionChanged = { chapter, page, totalPages ->
                                                             val percent = calculateBookProgressPercent(
                                                                 document = active.document,
@@ -721,24 +766,9 @@ class MainActivity : ComponentActivity() {
                                                     view.keepScreenOn = settings.appearance.keepScreenOn
                                                     view.onBottomCenterTap = { toggleReaderOverlay() }
                                                     view.brightnessSwipeEnabled = settings.appearance.brightnessSwipeEnabled
-                                                    view.onBrightnessDragStart = {
-                                                        val base = customWindowBrightness
-                                                            ?: BrightnessController.resolveCurrentBrightness(window, this@MainActivity)
-                                                        customWindowBrightness = base
-                                                        isDraggingBrightness = true
-                                                        brightnessOverlayValue = base
-                                                    }
-                                                    view.onBrightnessDelta = { delta ->
-                                                        val base = customWindowBrightness
-                                                            ?: BrightnessController.resolveCurrentBrightness(window, this@MainActivity)
-                                                        val next = BrightnessController.applyDelta(base, delta)
-                                                        customWindowBrightness = next
-                                                        BrightnessController.applyWindowBrightness(window, next)
-                                                        brightnessOverlayValue = next
-                                                    }
-                                                    view.onBrightnessDragEnd = {
-                                                        isDraggingBrightness = false
-                                                    }
+                                                    view.onBrightnessDragStart = handleBrightnessDragStart
+                                                    view.onBrightnessDelta = handleBrightnessDelta
+                                                    view.onBrightnessDragEnd = handleBrightnessDragEnd
                                                 },
                                                 onRelease = { view ->
                                                     if (readerViewRef === view) readerViewRef = null

@@ -49,10 +49,10 @@ object BrightnessController {
         }
     }
 
-    fun applyWindowBrightness(window: Window, brightness: Float) {
+    fun applyWindowBrightness(window: Window, brightness: Float, force: Boolean = false) {
         val clamped = brightness.coerceIn(MIN_BRIGHTNESS, MAX_BRIGHTNESS)
         val attrs = window.attributes
-        if (attrs.screenBrightness != clamped) {
+        if (force || attrs.screenBrightness != clamped) {
             attrs.screenBrightness = clamped
             window.attributes = attrs
         }

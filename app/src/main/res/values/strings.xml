@@ -226,4 +226,6 @@
     <string name="reader_switch_to_dark">Switch to dark theme</string>
     <string name="reader_overlay_back">Back to library</string>
     <string name="reader_chapter_label">Ch. %1$d/%2$d</string>
+    <string name="settings_saved_brightness">App brightness: %1$d%%</string>
+    <string name="settings_brightness_reset_auto">Auto</string>
 </resources>

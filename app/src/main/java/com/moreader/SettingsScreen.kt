@@ -27,6 +27,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -507,6 +508,41 @@ private fun AppearanceSectionContent(
             fg = fg,
             accent = accent
         ) { onSettingsChange(settings.copy(appearance = settings.appearance.copy(brightnessSwipeEnabled = it))) }
+
+        val savedBrightness = settings.appearance.customBrightness
+        if (settings.appearance.brightnessSwipeEnabled && savedBrightness != null) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 16.dp, end = 8.dp, bottom = 6.dp)
+            ) {
+                Text(
+                    text = stringResource(
+                        R.string.settings_saved_brightness,
+                        BrightnessController.toPercent(savedBrightness)
+                    ),
+                    color = fgSecondary,
+                    fontSize = 13.sp
+                )
+                TextButton(
+                    onClick = {
+                        onSettingsChange(
+                            settings.copy(
+                                appearance = settings.appearance.copy(customBrightness = null)
+                            )
+                        )
+                    }
+                ) {
+                    Text(
+                        text = stringResource(R.string.settings_brightness_reset_auto),
+                        color = accent,
+                        fontSize = 13.sp
+                    )
+                }
+            }
+        }
 
         GroupDivider(fg)
 

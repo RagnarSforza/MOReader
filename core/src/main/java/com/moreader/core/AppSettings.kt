@@ -8,6 +8,7 @@ data class AppearanceSettings(
     val showStatusBar: Boolean = true,
     val showActionBar: Boolean = true,
     val brightnessSwipeEnabled: Boolean = true,
+    val customBrightness: Float? = null,
     val keepScreenOn: Boolean = true
 )
 

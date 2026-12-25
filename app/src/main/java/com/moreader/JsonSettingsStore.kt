@@ -45,6 +45,7 @@ class JsonSettingsStore(context: Context) : SettingsStore {
             put("showStatusBar", s.appearance.showStatusBar)
             put("showActionBar", s.appearance.showActionBar)
             put("brightnessSwipeEnabled", s.appearance.brightnessSwipeEnabled)
+            s.appearance.customBrightness?.let { put("customBrightness", it.toDouble()) }
             put("keepScreenOn", s.appearance.keepScreenOn)
         })
 
@@ -101,6 +102,12 @@ class JsonSettingsStore(context: Context) : SettingsStore {
             showStatusBar = aObj.optBoolean("showStatusBar", defA.showStatusBar),
             showActionBar = aObj.optBoolean("showActionBar", defA.showActionBar),
             brightnessSwipeEnabled = aObj.optBoolean("brightnessSwipeEnabled", defA.brightnessSwipeEnabled),
+            customBrightness = if (aObj.has("customBrightness") && !aObj.isNull("customBrightness")) {
+                val rawVal = aObj.optDouble("customBrightness", Double.NaN)
+                if (rawVal.isFinite()) rawVal.toFloat().coerceIn(BrightnessController.MIN_BRIGHTNESS, BrightnessController.MAX_BRIGHTNESS) else null
+            } else {
+                defA.customBrightness
+            },
             keepScreenOn = aObj.optBoolean("keepScreenOn", defA.keepScreenOn)
         )
 

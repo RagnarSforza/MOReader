@@ -17,8 +17,8 @@ android {
         applicationId = "com.moreader"
         minSdk = 28
         targetSdk = 37
-        versionCode = 6
-        versionName = "0.3.3-alpha"
+        versionCode = 7
+        versionName = "0.3.4-alpha"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
