@@ -43,6 +43,7 @@ class DefaultLightThemePlugin : ReaderPlugin, ThemeProvider {
                 linkHex = "#3730A3",
                 buttonBgHex = "#4F46E5",
                 buttonTextHex = "#FFFFFF",
+                bookmarkHighlightHex = "#FDE68A",
                 fontFamily = "serif",
                 fontSizePx = 18,
                 lineHeight = 1.55f,

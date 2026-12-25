@@ -8,10 +8,16 @@ class PluginHost : PluginContext {
     private val storages = mutableMapOf<String, StoragePlugin>()
     private val reviewPlugins = mutableListOf<ReviewPlugin>()
     private val catalogs = mutableListOf<CatalogPlugin>()
+    private val textActions = mutableListOf<TextActionPlugin>()
+    private val bookmarkPlugins = mutableListOf<BookmarkPlugin>()
+    private val translators = mutableMapOf<String, TranslatorPlugin>()
     private val listeners = mutableListOf<(CoreEvent) -> Unit>()
 
     @Volatile
     var preferredStorageDriver: String? = null
+
+    @Volatile
+    var preferredTranslatorEngine: String? = null
 
     fun loadPlugin(plugin: ReaderPlugin) {
         if (plugins.containsKey(plugin.id)) return
@@ -27,6 +33,9 @@ class PluginHost : PluginContext {
         if (removed is ReviewStorage) reviewStorages.remove(removed)
         if (removed is StoragePlugin) storages.remove(removed.driverId)
         if (removed is ReviewPlugin) reviewPlugins.remove(removed)
+        if (removed is TextActionPlugin) textActions.remove(removed)
+        if (removed is BookmarkPlugin) bookmarkPlugins.remove(removed)
+        if (removed is TranslatorPlugin) translators.remove(removed.engineId)
         removed.onUnload()
     }
 
@@ -54,12 +63,34 @@ class PluginHost : PluginContext {
         if (catalog !in catalogs) catalogs.add(catalog)
     }
 
+    override fun registerTextAction(action: TextActionPlugin) {
+        if (textActions.none { it.actionId == action.actionId }) {
+            textActions.add(action)
+        }
+    }
+
+    override fun registerBookmarkPlugin(plugin: BookmarkPlugin) {
+        if (plugin !in bookmarkPlugins) bookmarkPlugins.add(plugin)
+    }
+
+    override fun registerTranslator(translator: TranslatorPlugin) {
+        translators[translator.engineId] = translator
+    }
+
     override fun getActiveStorage(driverId: String?): StoragePlugin? {
         val requested = driverId?.takeIf { it.isNotBlank() } ?: preferredStorageDriver?.takeIf { it.isNotBlank() }
         if (requested != null) {
             storages[requested]?.let { return it }
         }
         return storages.values.firstOrNull()
+    }
+
+    override fun getActiveTranslator(engineId: String?): TranslatorPlugin? {
+        val requested = engineId?.takeIf { it.isNotBlank() } ?: preferredTranslatorEngine?.takeIf { it.isNotBlank() }
+        if (requested != null) {
+            translators[requested]?.let { return it }
+        }
+        return translators.values.firstOrNull()
     }
 
     override fun emit(event: CoreEvent) {
@@ -79,6 +110,9 @@ class PluginHost : PluginContext {
     fun getStoragePlugins(): List<StoragePlugin> = storages.values.toList()
     fun getActiveReviewPlugin(): ReviewPlugin? = reviewPlugins.firstOrNull()
     fun getReviewPlugins(): List<ReviewPlugin> = reviewPlugins.toList()
+    fun getTextActionPlugins(): List<TextActionPlugin> = textActions.sortedBy { it.order }
+    fun getActiveBookmarkPlugin(): BookmarkPlugin? = bookmarkPlugins.firstOrNull()
+    fun getTranslatorPlugins(): List<TranslatorPlugin> = translators.values.toList()
 
     fun getTheme(id: String): ThemeProvider? = themes[id]
     fun getAllThemes(): List<ThemeProvider> = themes.values.toList()

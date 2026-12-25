@@ -82,6 +82,7 @@ fun ReaderOverlay(
     onToggleDarkLight: () -> Unit,
     onNavigate: (AppRoute) -> Unit,
     onSeekTo: (BookSeekTarget) -> Unit,
+    onOpenBookmarks: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val overlaySurface = Color(tokens.surface).copy(alpha = 0.96f)
@@ -230,6 +231,16 @@ fun ReaderOverlay(
                         onClick = onToggleDarkLight
                     )
 
+                    val bookMenuItems = if (onOpenBookmarks != null) {
+                        listOf(
+                            TopBarMenuItem(
+                                label = stringResource(R.string.reader_bookmarks),
+                                onClick = onOpenBookmarks
+                            )
+                        )
+                    } else {
+                        emptyList()
+                    }
                     AppNavigationMenuButton(
                         tokens = tokens,
                         host = host,
@@ -237,7 +248,8 @@ fun ReaderOverlay(
                         currentRoute = currentRoute,
                         isReading = true,
                         onOpenActiveBook = onDismiss,
-                        onNavigate = onNavigate
+                        onNavigate = onNavigate,
+                        extraMenuItems = bookMenuItems
                     )
                 }
 

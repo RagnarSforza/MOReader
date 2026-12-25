@@ -10,7 +10,9 @@ enum class ReaderErrorCode {
     EMPTY_FILE,
     EPUB_OPEN_FAILED,
     EPUB_PARSE_FAILED,
-    FB2_EMPTY_ARCHIVE
+    FB2_EMPTY_ARCHIVE,
+    TRANSLATOR_UNAVAILABLE,
+    TRANSLATION_FAILED
 }
 
 class ReaderException(

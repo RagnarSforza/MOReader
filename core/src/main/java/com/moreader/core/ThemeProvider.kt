@@ -22,6 +22,7 @@ data class ReaderCssParams(
     val linkHex: String = "#86EFAC",
     val buttonBgHex: String = "#4CAF50",
     val buttonTextHex: String = "#121212",
+    val bookmarkHighlightHex: String = "#2E5936",
     val fontFamily: String = "Roboto",
     val fontSizePx: Int = 15,
     val lineHeight: Float = 1.2f,
@@ -70,6 +71,7 @@ object ReaderCssCodec {
     --reader-link: ${normalizeHex(p.linkHex, "#86EFAC")};
     --reader-button-bg: ${normalizeHex(p.buttonBgHex, "#4CAF50")};
     --reader-button-text: ${normalizeHex(p.buttonTextHex, "#121212")};
+    --reader-bookmark-bg: ${normalizeHex(p.bookmarkHighlightHex, "#2E5936")};
     --reader-font-family: ${p.fontFamily.ifBlank { "Roboto" }};
     --reader-font-size: ${p.fontSizePx.coerceIn(10, 42)}px;
     --reader-line-height: $lineHeightStr;
@@ -116,6 +118,11 @@ button, .btn {
     background-color: var(--reader-button-bg) !important;
     color: var(--reader-button-text) !important;
 }
+
+.moreader-bookmark {
+    background-color: var(--reader-bookmark-bg, #2E5936) !important;
+    border-radius: 3px;
+}
         """.trimIndent()
     }
 
@@ -130,6 +137,7 @@ button, .btn {
         val link = readVar("--reader-link") ?: fallback.linkHex
         val btnBg = readVar("--reader-button-bg") ?: fallback.buttonBgHex
         val btnText = readVar("--reader-button-text") ?: fallback.buttonTextHex
+        val bookmarkBg = readVar("--reader-bookmark-bg") ?: fallback.bookmarkHighlightHex
         val font = readVar("--reader-font-family") ?: fallback.fontFamily
         val fontSize = readVar("--reader-font-size")?.let { extractNumber(it)?.toInt() } ?: fallback.fontSizePx
         val lineHeight = readVar("--reader-line-height")?.let { extractNumber(it)?.toFloat() } ?: fallback.lineHeight
@@ -146,6 +154,7 @@ button, .btn {
             linkHex = normalizeHex(link, fallback.linkHex),
             buttonBgHex = normalizeHex(btnBg, fallback.buttonBgHex),
             buttonTextHex = normalizeHex(btnText, fallback.buttonTextHex),
+            bookmarkHighlightHex = normalizeHex(bookmarkBg, fallback.bookmarkHighlightHex),
             fontFamily = font,
             fontSizePx = fontSize.coerceIn(10, 42),
             lineHeight = lineHeight.coerceIn(1.0f, 2.5f),
@@ -173,6 +182,7 @@ button, .btn {
             "--reader-link" to normalizeHex(p.linkHex, "#86EFAC"),
             "--reader-button-bg" to normalizeHex(p.buttonBgHex, "#4CAF50"),
             "--reader-button-text" to normalizeHex(p.buttonTextHex, "#121212"),
+            "--reader-bookmark-bg" to normalizeHex(p.bookmarkHighlightHex, "#2E5936"),
             "--reader-font-family" to p.fontFamily.ifBlank { "Roboto" },
             "--reader-font-size" to "${p.fontSizePx.coerceIn(10, 42)}px",
             "--reader-line-height" to lineHeightStr,

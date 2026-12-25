@@ -9,6 +9,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -19,11 +20,17 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -51,6 +58,8 @@ import com.moreader.core.LibraryViewMode
 import com.moreader.core.PluginHost
 import com.moreader.core.ThemeProvider
 import com.moreader.core.ThemeTokens
+import com.moreader.core.TranslatorLanguage
+import java.util.Locale
 
 private enum class SettingsSection {
     APPEARANCE,
@@ -981,6 +990,136 @@ private fun PluginsSectionContent(
         }
     }
 
+    // Настройка плагина перевода: выбор движка-переводчика и языковой пары из списка движка
+    val translatorPlugins = remember(host) { host.getTranslatorPlugins() }
+    val translatePlugin = remember(host) {
+        host.getTextActionPlugins().firstOrNull { it.actionId == "translate" }
+    }
+    if (translatePlugin != null) {
+        val translatePluginId = translatePlugin.id
+        val currentValues = settings.pluginValues[translatePluginId].orEmpty()
+        val activeTranslator = translatorPlugins.firstOrNull { it.engineId == currentValues["translatorEngine"] }
+            ?: translatorPlugins.firstOrNull()
+        val currentEngine = activeTranslator?.engineId
+        val engineLanguages = activeTranslator?.supportedLanguages.orEmpty()
+        val supportsAuto = activeTranslator?.supportsAutoDetect != false
+
+        val sourceLang = currentValues["sourceLang"] ?: "auto"
+        val targetLang = currentValues["targetLang"] ?: "ru"
+        val autoLabel = stringResource(R.string.settings_lang_auto)
+        val displayLocale = remember { Locale.getDefault() }
+
+        fun formatLanguageLabel(code: String): String {
+            if (code == "auto") return autoLabel
+            val lang = engineLanguages.firstOrNull { it.code.equals(code, ignoreCase = true) }
+            val localized = formatTranslatorLanguageDisplay(code, lang?.name ?: code, displayLocale)
+            return "$localized (${lang?.code ?: code})"
+        }
+
+        fun updateTranslateSettings(vararg pairs: Pair<String, String>) {
+            val updatedMap = settings.pluginValues.toMutableMap()
+            updatedMap[translatePluginId] = currentValues + pairs.toMap()
+            onSettingsChange(settings.copy(pluginValues = updatedMap))
+        }
+
+        var pickingTarget by remember { mutableStateOf<Boolean?>(null) } // false = source, true = target
+
+        SettingsGroupCard(surface = surface, fg = fg) {
+            Text(
+                text = stringResource(R.string.settings_translate_plugin),
+                color = accent,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(bottom = 6.dp)
+            )
+            if (translatorPlugins.isNotEmpty()) {
+                Text(
+                    text = stringResource(R.string.settings_translator_engine),
+                    color = fgSecondary,
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(bottom = 6.dp)
+                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(bottom = 10.dp)
+                ) {
+                    translatorPlugins.forEach { engine ->
+                        ChipOption(
+                            label = engine.engineName,
+                            selected = engine.engineId == currentEngine,
+                            fg = fg,
+                            accent = accent
+                        ) {
+                            val newLangs = engine.supportedLanguages
+                            val nextSource = when {
+                                sourceLang == "auto" && engine.supportsAutoDetect -> "auto"
+                                newLangs.any { it.code.equals(sourceLang, ignoreCase = true) } -> sourceLang
+                                engine.supportsAutoDetect -> "auto"
+                                else -> newLangs.firstOrNull()?.code ?: sourceLang
+                            }
+                            val nextTarget = when {
+                                newLangs.any { it.code.equals(targetLang, ignoreCase = true) } -> targetLang
+                                else -> newLangs.firstOrNull()?.code ?: targetLang
+                            }
+                            updateTranslateSettings(
+                                "translatorEngine" to engine.engineId,
+                                "sourceLang" to nextSource,
+                                "targetLang" to nextTarget
+                            )
+                        }
+                    }
+                }
+            }
+
+            LanguageSelectRow(
+                label = stringResource(R.string.settings_translate_source_lang),
+                selectedDisplay = formatLanguageLabel(sourceLang),
+                fg = fg,
+                fgSecondary = fgSecondary,
+                accent = accent,
+                onClick = { pickingTarget = false }
+            )
+
+            GroupDivider(fg)
+
+            LanguageSelectRow(
+                label = stringResource(R.string.settings_translate_target_lang),
+                selectedDisplay = formatLanguageLabel(targetLang),
+                fg = fg,
+                fgSecondary = fgSecondary,
+                accent = accent,
+                onClick = { pickingTarget = true }
+            )
+        }
+
+        pickingTarget?.let { isTarget ->
+            TranslatorLanguagePickerDialog(
+                title = stringResource(
+                    if (isTarget) R.string.settings_translate_target_lang
+                    else R.string.settings_translate_source_lang
+                ),
+                languages = engineLanguages,
+                includeAuto = !isTarget && supportsAuto,
+                autoLabel = autoLabel,
+                selectedCode = if (isTarget) targetLang else sourceLang,
+                surface = surface,
+                fg = fg,
+                fgSecondary = fgSecondary,
+                accent = accent,
+                onSelect = { chosenCode ->
+                    updateTranslateSettings(
+                        (if (isTarget) "targetLang" else "sourceLang") to chosenCode
+                    )
+                    pickingTarget = null
+                },
+                onDismiss = { pickingTarget = null }
+            )
+        }
+    }
+
     // Остальные подключённые плагины (парсеры, каталоги и т.д.)
     if (otherPlugins.isNotEmpty()) {
         SettingsGroupCard(surface = surface, fg = fg) {
@@ -1164,4 +1303,181 @@ private fun formatDirLabel(raw: String): String {
     if (!raw.startsWith("content://")) return raw
     val decoded = Uri.decode(raw)
     return decoded.substringAfterLast("primary:", decoded.substringAfterLast('/'))
+}
+
+private fun formatTranslatorLanguageDisplay(
+    code: String,
+    fallbackName: String,
+    displayLocale: Locale
+): String {
+    val locale = Locale.forLanguageTag(code)
+    val display = locale.getDisplayName(displayLocale).trim()
+    val chosen = if (display.isNotBlank() && !display.equals(code, ignoreCase = true)) {
+        display
+    } else {
+        fallbackName
+    }
+    return chosen.replaceFirstChar { ch ->
+        if (ch.isLowerCase()) ch.titlecase(displayLocale) else ch.toString()
+    }
+}
+
+@Composable
+private fun LanguageSelectRow(
+    label: String,
+    selectedDisplay: String,
+    fg: Color,
+    fgSecondary: Color,
+    accent: Color,
+    onClick: () -> Unit
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(vertical = 8.dp)
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(
+                text = label,
+                color = fgSecondary,
+                fontSize = 12.sp
+            )
+            Text(
+                text = selectedDisplay,
+                color = fg,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Text(
+            text = "▾",
+            color = accent,
+            fontSize = 18.sp,
+            fontWeight = FontWeight.SemiBold
+        )
+    }
+}
+
+@Composable
+private fun TranslatorLanguagePickerDialog(
+    title: String,
+    languages: List<TranslatorLanguage>,
+    includeAuto: Boolean,
+    autoLabel: String,
+    selectedCode: String,
+    surface: Color,
+    fg: Color,
+    fgSecondary: Color,
+    accent: Color,
+    onSelect: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var query by remember { mutableStateOf("") }
+    val displayLocale = remember { Locale.getDefault() }
+
+    val sortedItems = remember(languages, includeAuto, autoLabel, displayLocale) {
+        val mapped = languages
+            .map { lang ->
+                val localized = formatTranslatorLanguageDisplay(lang.code, lang.name, displayLocale)
+                Triple(lang.code, localized, lang.name)
+            }
+            .sortedBy { it.second.lowercase(displayLocale) }
+        if (includeAuto) {
+            listOf(Triple("auto", autoLabel, "auto")) + mapped
+        } else {
+            mapped
+        }
+    }
+
+    val filtered = remember(sortedItems, query) {
+        val q = query.trim().lowercase()
+        if (q.isEmpty()) {
+            sortedItems
+        } else {
+            sortedItems.filter { [code, localized, englishName] ->
+                code.lowercase().contains(q) ||
+                    localized.lowercase().contains(q) ||
+                    englishName.lowercase().contains(q)
+            }
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = surface,
+        title = {
+            Text(text = title, color = fg, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+        },
+        text = {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    placeholder = {
+                        Text(
+                            text = stringResource(R.string.settings_search_language),
+                            color = fgSecondary
+                        )
+                    },
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = fg,
+                        unfocusedTextColor = fg,
+                        focusedBorderColor = accent,
+                        unfocusedBorderColor = fgSecondary.copy(alpha = 0.45f)
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 320.dp)
+                ) {
+                    items(filtered, key = { it.first }) { [code, localized, _] ->
+                        val isSelected = code.equals(selectedCode, ignoreCase = true)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onSelect(code) }
+                                .padding(horizontal = 4.dp, vertical = 10.dp)
+                        ) {
+                            Text(
+                                text = if (code == "auto") localized else "$localized ($code)",
+                                color = if (isSelected) accent else fg,
+                                fontSize = 14.sp,
+                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f).padding(end = 8.dp)
+                            )
+                            if (isSelected) {
+                                Text(
+                                    text = "✓",
+                                    color = accent,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                        HorizontalDivider(color = fg.copy(alpha = 0.07f))
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text(text = stringResource(R.string.action_close), color = accent)
+            }
+        }
+    )
 }

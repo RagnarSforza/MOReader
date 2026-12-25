@@ -291,6 +291,136 @@ class BookWebViewInstrumentedTest {
         }
     }
 
+    @Test
+    fun wordSnapSelectionAndBookmarkHighlightsWorkInWebView() {
+        val webViewRef = AtomicReference<BookWebView>()
+        val doc = sampleDoc()
+        val theme = sampleTheme()
+
+        instrumentation.runOnMainSync {
+            val view = BookWebView(context)
+            view.measure(
+                android.view.View.MeasureSpec.makeMeasureSpec(1080, android.view.View.MeasureSpec.EXACTLY),
+                android.view.View.MeasureSpec.makeMeasureSpec(1920, android.view.View.MeasureSpec.EXACTLY)
+            )
+            view.layout(0, 0, 1080, 1920)
+            view.openBook(doc, theme)
+            webViewRef.set(view)
+        }
+
+        val view = webViewRef.get()
+        evalUntil(view, "document.body ? document.body.innerText : ''") {
+            it.contains("First chapter content")
+        }
+
+        // Find visual coordinates of the heading/paragraph text inside the WebView
+        val rectJson = evalUntil(
+            view,
+            "(function(){ var p = document.querySelector('p'); if(!p) return ''; var r = p.getBoundingClientRect(); return r.left + ',' + r.top + ',' + r.width + ',' + r.height; })()"
+        ) { it.contains(",") }
+        val coords = rectJson.trim('"').split(',').map { it.toFloat() }
+        val density = context.resources.displayMetrics.density
+        val tapX = (coords[0] + 18f) * density
+        val tapY = (coords[1] + coords[3] / 2f) * density
+
+        val selLatch = CountDownLatch(1)
+        val selRef = AtomicReference<ReaderTextSelection?>()
+        instrumentation.runOnMainSync {
+            view.selectWordAt(tapX, tapY) { sel ->
+                selRef.set(sel)
+                selLatch.countDown()
+            }
+        }
+        assertTrue("Timed out waiting for selectWordAt", selLatch.await(3, TimeUnit.SECONDS))
+        val selection = selRef.get()
+        assertTrue("Expected snapped word selection, got $selection", selection != null && selection.text.isNotBlank())
+        assertTrue("Expected startOffset < endOffset", selection!!.startOffset < selection.endOffset)
+
+        // Apply bookmark highlight for that range and verify DOM span + hitTestBookmark
+        instrumentation.runOnMainSync {
+            view.applyBookmarkHighlights(
+                listOf(ChapterBookmarkRange("bm-test-1", selection.startOffset, selection.endOffset))
+            )
+        }
+        val markCount = evalUntil(view, "String(document.querySelectorAll('.moreader-bookmark').length)") {
+            it.trim('"').toIntOrNull()?.let { n -> n >= 1 } == true
+        }
+        assertTrue("Expected bookmark span in DOM, got $markCount", markCount.trim('"').toInt() >= 1)
+
+        val hitLatch = CountDownLatch(1)
+        val hitRef = AtomicReference<BookmarkTapInfo?>()
+        instrumentation.runOnMainSync {
+            view.hitTestBookmark(selection.anchorCenterX, (selection.anchorTopY + selection.anchorBottomY) / 2f) { hit ->
+                hitRef.set(hit)
+                hitLatch.countDown()
+            }
+        }
+        assertTrue("Timed out waiting for hitTestBookmark", hitLatch.await(3, TimeUnit.SECONDS))
+        assertEquals("bm-test-1", hitRef.get()?.bookmarkId)
+
+        instrumentation.runOnMainSync {
+            view.destroy()
+        }
+    }
+
+    @Test
+    fun wordSnapDoesNotCrossAdjacentBlockElementsWithoutWhitespace() {
+        val webViewRef = AtomicReference<BookWebView>()
+        val tightHtmlDoc = BookDocument(
+            title = "Tight Blocks",
+            rawAuthors = emptyList(),
+            language = "en",
+            chapters = listOf(
+                BookChapter(
+                    id = "ch1",
+                    title = "Intro",
+                    htmlBody = "<html><body><p>Genres: Fantasy, Survival</p><h2>Description</h2><p id=\"desc\">Drew took a shady deal.</p></body></html>"
+                )
+            )
+        )
+
+        instrumentation.runOnMainSync {
+            val view = BookWebView(context)
+            view.measure(
+                android.view.View.MeasureSpec.makeMeasureSpec(1080, android.view.View.MeasureSpec.EXACTLY),
+                android.view.View.MeasureSpec.makeMeasureSpec(1920, android.view.View.MeasureSpec.EXACTLY)
+            )
+            view.layout(0, 0, 1080, 1920)
+            view.openBook(tightHtmlDoc, sampleTheme())
+            webViewRef.set(view)
+        }
+
+        val view = webViewRef.get()
+        evalUntil(view, "document.body ? document.body.innerText : ''") {
+            it.contains("Drew took a shady deal")
+        }
+
+        val rectJson = evalUntil(
+            view,
+            "(function(){ var p = document.getElementById('desc'); if(!p) return ''; var r = document.createRange(); r.setStart(p.firstChild, 0); r.setEnd(p.firstChild, 4); var b = r.getBoundingClientRect(); return b.left + ',' + b.top + ',' + b.width + ',' + b.height; })()"
+        ) { it.contains(",") }
+        val coords = rectJson.trim('"').split(',').map { it.toFloat() }
+        val density = context.resources.displayMetrics.density
+        val tapX = (coords[0] + coords[2] / 2f) * density
+        val tapY = (coords[1] + coords[3] / 2f) * density
+
+        val latch = CountDownLatch(1)
+        val selRef = AtomicReference<ReaderTextSelection?>()
+        instrumentation.runOnMainSync {
+            view.selectWordAt(tapX, tapY) { sel ->
+                selRef.set(sel)
+                latch.countDown()
+            }
+        }
+        assertTrue("Timed out waiting for selectWordAt on Drew", latch.await(3, TimeUnit.SECONDS))
+        val sel = selRef.get()
+        assertEquals("Drew", sel?.text)
+
+        instrumentation.runOnMainSync {
+            view.destroy()
+        }
+    }
+
     private fun evalUntil(view: BookWebView, script: String, predicate: (String) -> Boolean): String {
         val deadline = System.currentTimeMillis() + 8_000L
         var last = ""

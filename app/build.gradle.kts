@@ -17,8 +17,8 @@ android {
         applicationId = "com.moreader"
         minSdk = 28
         targetSdk = 37
-        versionCode = 7
-        versionName = "0.3.4-alpha"
+        versionCode = 8
+        versionName = "0.4.0-alpha"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -82,6 +82,10 @@ dependencies {
     implementation(project(":plugin:catalog:opds"))
     implementation(project(":plugin:storage:sqlite"))
     implementation(project(":plugin:reviews:default"))
+    implementation(project(":plugin:bookmarks:default"))
+    implementation(project(":plugin:translator:google"))
+    implementation(project(":plugin:textaction:copy"))
+    implementation(project(":plugin:textaction:translate"))
     testImplementation(libs.junit)
     androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)

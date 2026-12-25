@@ -49,5 +49,7 @@ object ErrorLocalizer {
             ReaderErrorCode.EPUB_OPEN_FAILED -> context.getString(R.string.err_epub_open_failed)
             ReaderErrorCode.EPUB_PARSE_FAILED -> context.getString(R.string.err_epub_parse_failed)
             ReaderErrorCode.FB2_EMPTY_ARCHIVE -> context.getString(R.string.err_fb2_empty_archive)
+            ReaderErrorCode.TRANSLATOR_UNAVAILABLE -> context.getString(R.string.err_translator_unavailable)
+            ReaderErrorCode.TRANSLATION_FAILED -> context.getString(R.string.err_translation_failed)
         }
 }

@@ -11,6 +11,7 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextInput
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.moreader.core.AppSettings
 import com.moreader.core.LibraryViewMode
@@ -206,5 +207,50 @@ class SettingsFunctionalTest {
         composeRule.onNodeWithText(res.getString(R.string.settings_notif_errors)).assertIsDisplayed()
         composeRule.onNodeWithText(res.getString(R.string.settings_notif_permissions)).assertIsDisplayed()
         assertTrue(!currentSettings.notifications.showSyncMessages && currentSettings.notifications.showErrorMessages)
+    }
+
+    @Test
+    fun pluginsSectionOpensSearchableTranslatorLanguageSelect() {
+        val res = composeRule.activity
+        host.loadPlugin(com.moreader.plugin.translator.google.GoogleTranslatorPlugin())
+        host.loadPlugin(com.moreader.plugin.textaction.translate.TranslateTextActionPlugin())
+        val themes = themeStore.listAllThemes(host)
+        val darkTokens = themes.first { it.id == "dark" }
+        var currentSettings by mutableStateOf(AppSettings())
+
+        composeRule.setContent {
+            SettingsScreen(
+                settings = currentSettings,
+                tokens = darkTokens,
+                availableThemes = themes,
+                themeStore = themeStore,
+                host = host,
+                registry = PluginScreenRegistry(),
+                currentRoute = AppRoute.Settings,
+                onSettingsChange = { currentSettings = it },
+                onThemeEdited = {},
+                onThemeImported = {},
+                onThemeReset = {},
+                onLanguageChange = {},
+                onNavigate = {},
+                onBack = {}
+            )
+        }
+
+        composeRule.onNodeWithText(res.getString(R.string.settings_plugins)).performClick()
+        composeRule.onNodeWithText(res.getString(R.string.settings_translate_target_lang)).performScrollTo().performClick()
+        composeRule.waitForIdle()
+
+        // Searchable select exposes all Google Translate languages (e.g. Japanese "ja")
+        composeRule.onNodeWithText(res.getString(R.string.settings_search_language)).performTextInput("japanese")
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("(ja)", substring = true).performClick()
+        composeRule.waitForIdle()
+
+        assertEquals(
+            "ja",
+            currentSettings.pluginValues[com.moreader.plugin.textaction.translate.TranslateTextActionPlugin.PLUGIN_ID]
+                ?.get("targetLang")
+        )
     }
 }

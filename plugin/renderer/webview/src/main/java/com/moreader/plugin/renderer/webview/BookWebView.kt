@@ -17,6 +17,7 @@ import android.webkit.WebViewClient
 import com.moreader.core.BookDocument
 import com.moreader.core.ReaderCssCodec
 import com.moreader.core.ThemeTokens
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import kotlin.math.abs
@@ -25,7 +26,8 @@ private data class PendingChapterLoad(
     val index: Int,
     val jumpToLastPage: Boolean,
     val startPage: Int,
-    val startFraction: Float?
+    val startFraction: Float?,
+    val startOffset: Int?
 )
 
 @SuppressLint("SetJavaScriptEnabled")
@@ -40,9 +42,12 @@ class BookWebView(context: Context) : WebView(context) {
     private var pendingJumpToLastPage: Boolean = false
     private var pendingStartPage: Int = 0
     private var pendingStartFraction: Float? = null
+    private var pendingStartOffset: Int? = null
     private var pendingInitialLoad: PendingChapterLoad? = null
     internal var hostedInReaderPager: Boolean = false
     internal var isBackgroundSlot: Boolean = false
+    internal var hasBookmarks: Boolean = false
+        private set
 
     var onBottomCenterTap: (() -> Unit)? = null
     var onPositionChanged: ((chapterIndex: Int, pageIndex: Int, totalPagesInChapter: Int) -> Unit)? = null
@@ -86,6 +91,8 @@ class BookWebView(context: Context) : WebView(context) {
         isHorizontalScrollBarEnabled = false
         isVerticalScrollBarEnabled = false
         overScrollMode = OVER_SCROLL_NEVER
+        isLongClickable = false
+        setOnLongClickListener { true }
 
         // Перехватываем запросы к https://book.local/... и отдаём картинки/CSS прямо из памяти
         webViewClient = object : WebViewClient() {
@@ -134,10 +141,14 @@ class BookWebView(context: Context) : WebView(context) {
                 val goToLast = pendingJumpToLastPage
                 val startPage = pendingStartPage
                 val startFractionArg = pendingStartFraction?.toString() ?: "null"
+                val startOffsetArg = pendingStartOffset?.toString() ?: "null"
                 pendingJumpToLastPage = false
                 pendingStartPage = 0
                 pendingStartFraction = null
-                evaluateJavascript("window.__moreader ? window.__moreader.init($goToLast, $startPage, $startFractionArg) : '';") { result ->
+                pendingStartOffset = null
+                evaluateJavascript(
+                    "window.__moreader ? window.__moreader.init($goToLast, $startPage, $startFractionArg, $startOffsetArg) : '';"
+                ) { result ->
                     isChapterLoading = false
                     syncPageState(result, notifyPosition = !isBackgroundSlot)
                     onChapterReady?.invoke(currentChapterIndex, currentPage, totalPages)
@@ -168,7 +179,8 @@ class BookWebView(context: Context) : WebView(context) {
                     index = pending.index,
                     jumpToLastPage = pending.jumpToLastPage,
                     startPage = pending.startPage,
-                    startFraction = pending.startFraction
+                    startFraction = pending.startFraction,
+                    startOffset = pending.startOffset
                 )
                 return
             }
@@ -183,7 +195,7 @@ class BookWebView(context: Context) : WebView(context) {
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        // Когда слот управляется BookReaderView, все жесты перелистывания/яркости обрабатывает контейнер
+        // Когда слот управляется BookReaderView, все жесты перелистывания/яркости/выделения обрабатывает контейнер
         if (hostedInReaderPager) return false
         if (isChapterLoading) return true
 
@@ -327,17 +339,25 @@ class BookWebView(context: Context) : WebView(context) {
         index: Int,
         jumpToLastPage: Boolean = false,
         startPage: Int = 0,
-        startFraction: Float? = null
+        startFraction: Float? = null,
+        startOffset: Int? = null
     ) {
         val doc = document ?: return
         if (index !in doc.chapters.indices) return
         val safeStart = if (jumpToLastPage) 0 else startPage.coerceAtLeast(0)
         val safeFraction = if (jumpToLastPage) null else startFraction?.coerceIn(0f, 1f)
+        val safeOffset = if (jumpToLastPage) null else startOffset?.coerceAtLeast(0)
         if (width > 0 && height > 0) {
             pendingInitialLoad = null
-            loadChapter(index, jumpToLastPage = jumpToLastPage, startPage = safeStart, startFraction = safeFraction)
+            loadChapter(
+                index = index,
+                jumpToLastPage = jumpToLastPage,
+                startPage = safeStart,
+                startFraction = safeFraction,
+                startOffset = safeOffset
+            )
         } else {
-            pendingInitialLoad = PendingChapterLoad(index, jumpToLastPage, safeStart, safeFraction)
+            pendingInitialLoad = PendingChapterLoad(index, jumpToLastPage, safeStart, safeFraction, safeOffset)
             post {
                 val pending = pendingInitialLoad ?: return@post
                 if (width > 0 && height > 0) {
@@ -346,7 +366,8 @@ class BookWebView(context: Context) : WebView(context) {
                         index = pending.index,
                         jumpToLastPage = pending.jumpToLastPage,
                         startPage = pending.startPage,
-                        startFraction = pending.startFraction
+                        startFraction = pending.startFraction,
+                        startOffset = pending.startOffset
                     )
                 }
             }
@@ -358,6 +379,7 @@ class BookWebView(context: Context) : WebView(context) {
         currentChapterIndex = -1
         currentPage = 0
         totalPages = 1
+        hasBookmarks = false
         isChapterLoading = false
         loadUrl("about:blank")
     }
@@ -379,7 +401,8 @@ class BookWebView(context: Context) : WebView(context) {
                 index = currentChapterIndex,
                 jumpToLastPage = pinToLastPage,
                 startPage = currentPage,
-                startFraction = pendingStartFraction
+                startFraction = pendingStartFraction,
+                startOffset = pendingStartOffset
             )
             return
         }
@@ -415,7 +438,8 @@ class BookWebView(context: Context) : WebView(context) {
         index: Int,
         jumpToLastPage: Boolean = false,
         startPage: Int = 0,
-        startFraction: Float? = null
+        startFraction: Float? = null,
+        startOffset: Int? = null
     ) {
         val doc = document ?: return
         val tokens = theme ?: return
@@ -428,10 +452,12 @@ class BookWebView(context: Context) : WebView(context) {
         currentChapterIndex = index
         currentPage = 0
         totalPages = 1
+        hasBookmarks = false
         isChapterLoading = true
         pendingJumpToLastPage = jumpToLastPage
         pendingStartPage = if (jumpToLastPage) 0 else startPage.coerceAtLeast(0)
         pendingStartFraction = if (jumpToLastPage) null else startFraction?.coerceIn(0f, 1f)
+        pendingStartOffset = if (jumpToLastPage) null else startOffset?.coerceAtLeast(0)
 
         val chapter = doc.chapters[index]
         val html = injectPaginationAndTheme(
@@ -439,7 +465,8 @@ class BookWebView(context: Context) : WebView(context) {
             tokens = tokens,
             jumpToLastPage = jumpToLastPage,
             startPage = pendingStartPage,
-            startFraction = pendingStartFraction
+            startFraction = pendingStartFraction,
+            startOffset = pendingStartOffset
         )
         val baseUrl = "https://book.local/${chapter.id}"
 
@@ -502,6 +529,153 @@ class BookWebView(context: Context) : WebView(context) {
         }
     }
 
+    internal fun jumpToOffsetImmediate(charOffset: Int) {
+        if (isChapterLoading || currentChapterIndex < 0) return
+        evaluateJavascript(
+            "window.__moreader ? window.__moreader.goToOffset(${charOffset.coerceAtLeast(0)}) : '';"
+        ) { result ->
+            syncPageState(result, notifyPosition = !isBackgroundSlot)
+        }
+    }
+
+    internal fun selectWordAt(viewX: Float, viewY: Float, callback: (ReaderTextSelection?) -> Unit) {
+        if (isChapterLoading || currentChapterIndex < 0) {
+            callback(null)
+            return
+        }
+        val density = resources.displayMetrics.density.coerceAtLeast(1f)
+        val cssX = viewX / density
+        val cssY = viewY / density
+        evaluateJavascript(
+            "window.__moreader ? window.__moreader.selectWordAt($cssX, $cssY) : '';"
+        ) { raw ->
+            callback(parseSelectionJson(raw, density))
+        }
+    }
+
+    internal fun updateSelectionHandle(
+        isStart: Boolean,
+        viewX: Float,
+        viewY: Float,
+        callback: (ReaderTextSelection?) -> Unit
+    ) {
+        if (isChapterLoading || currentChapterIndex < 0) {
+            callback(null)
+            return
+        }
+        val density = resources.displayMetrics.density.coerceAtLeast(1f)
+        val cssX = viewX / density
+        val cssY = viewY / density
+        evaluateJavascript(
+            "window.__moreader ? window.__moreader.updateSelectionHandle($isStart, $cssX, $cssY) : '';"
+        ) { raw ->
+            callback(parseSelectionJson(raw, density))
+        }
+    }
+
+    internal fun clearJsSelection() {
+        if (currentChapterIndex < 0) return
+        evaluateJavascript("window.__moreader && window.__moreader.clearSelection();", null)
+    }
+
+    internal fun applyBookmarkHighlights(bookmarks: List<ChapterBookmarkRange>) {
+        hasBookmarks = bookmarks.isNotEmpty()
+        if (currentChapterIndex < 0 || isChapterLoading) return
+        val arr = JSONArray()
+        bookmarks.forEach { b ->
+            arr.put(JSONObject().apply {
+                put("id", b.id)
+                put("start", b.startOffset)
+                put("end", b.endOffset)
+            })
+        }
+        val quoted = JSONObject.quote(arr.toString())
+        evaluateJavascript(
+            "window.__moreader && window.__moreader.applyBookmarks(JSON.parse($quoted));",
+            null
+        )
+    }
+
+    internal fun hitTestBookmark(viewX: Float, viewY: Float, callback: (BookmarkTapInfo?) -> Unit) {
+        if (isChapterLoading || currentChapterIndex < 0 || !hasBookmarks) {
+            callback(null)
+            return
+        }
+        val density = resources.displayMetrics.density.coerceAtLeast(1f)
+        val cssX = viewX / density
+        val cssY = viewY / density
+        evaluateJavascript(
+            "window.__moreader ? window.__moreader.hitTestBookmark($cssX, $cssY) : '';"
+        ) { raw ->
+            callback(parseBookmarkTapJson(raw, density))
+        }
+    }
+
+    private fun parseSelectionJson(raw: String?, density: Float): ReaderTextSelection? {
+        val unquoted = decodeJsStringResult(raw) ?: return null
+        if (unquoted.isBlank()) return null
+        return runCatching {
+            val obj = JSONObject(unquoted)
+            val text = obj.optString("text").trim()
+            if (text.isEmpty()) return null
+            val startOffset = obj.optInt("startOffset", 0)
+            val endOffset = obj.optInt("endOffset", 0)
+            val rectsArr = obj.optJSONArray("rects") ?: return null
+            val rects = mutableListOf<ReaderHighlightRect>()
+            for (i in 0 until rectsArr.length()) {
+                val r = rectsArr.optJSONObject(i) ?: continue
+                rects.add(
+                    ReaderHighlightRect(
+                        left = r.optDouble("l").toFloat() * density,
+                        top = r.optDouble("t").toFloat() * density,
+                        right = r.optDouble("r").toFloat() * density,
+                        bottom = r.optDouble("b").toFloat() * density
+                    )
+                )
+            }
+            if (rects.isEmpty()) return null
+            val sh = obj.optJSONObject("startHandle")
+            val eh = obj.optJSONObject("endHandle")
+            ReaderTextSelection(
+                chapterIndex = currentChapterIndex,
+                pageIndex = currentPage,
+                totalPagesInChapter = totalPages,
+                text = text,
+                startOffset = startOffset,
+                endOffset = endOffset,
+                rects = rects,
+                startHandleX = (sh?.optDouble("x")?.toFloat() ?: (rects.first().left / density)) * density,
+                startHandleY = (sh?.optDouble("y")?.toFloat() ?: (rects.first().bottom / density)) * density,
+                startHandleHeight = (sh?.optDouble("h")?.toFloat() ?: ((rects.first().bottom - rects.first().top) / density)) * density,
+                endHandleX = (eh?.optDouble("x")?.toFloat() ?: (rects.last().right / density)) * density,
+                endHandleY = (eh?.optDouble("y")?.toFloat() ?: (rects.last().bottom / density)) * density,
+                endHandleHeight = (eh?.optDouble("h")?.toFloat() ?: ((rects.last().bottom - rects.last().top) / density)) * density
+            )
+        }.getOrNull()
+    }
+
+    private fun parseBookmarkTapJson(raw: String?, density: Float): BookmarkTapInfo? {
+        val unquoted = decodeJsStringResult(raw) ?: return null
+        if (unquoted.isBlank()) return null
+        return runCatching {
+            val obj = JSONObject(unquoted)
+            val id = obj.optString("id").trim()
+            if (id.isEmpty()) return null
+            BookmarkTapInfo(
+                bookmarkId = id,
+                anchorX = obj.optDouble("x").toFloat() * density,
+                anchorY = obj.optDouble("y").toFloat() * density
+            )
+        }.getOrNull()
+    }
+
+    private fun decodeJsStringResult(raw: String?): String? {
+        if (raw.isNullOrBlank() || raw == "null" || raw == "\"\"") return null
+        return runCatching {
+            JSONArray("[$raw]").optString(0)
+        }.getOrNull()
+    }
+
     private fun canMove(dir: Int): Boolean {
         val doc = document ?: return false
         return if (dir == 1) {
@@ -538,13 +712,15 @@ class BookWebView(context: Context) : WebView(context) {
         tokens: ThemeTokens,
         jumpToLastPage: Boolean,
         startPage: Int,
-        startFraction: Float? = null
+        startFraction: Float? = null,
+        startOffset: Int? = null
     ): String {
         val bg = tokens.background.toCssHex()
         val fg = tokens.textPrimary.toCssHex()
         val link = tokens.link.toCssHex()
         val themeCss = tokens.readerCss.replace("</style>", "", ignoreCase = true)
         val startFractionJs = startFraction?.toString() ?: "null"
+        val startOffsetJs = startOffset?.toString() ?: "null"
 
         val headInjection = """
             <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
@@ -557,6 +733,9 @@ class BookWebView(context: Context) : WebView(context) {
                     overflow: hidden !important;
                     background-color: var(--reader-bg, var(--theme-fallback-bg, $bg)) !important;
                     -webkit-text-size-adjust: 100% !important;
+                    -webkit-user-select: none !important;
+                    user-select: none !important;
+                    -webkit-touch-callout: none !important;
                 }
                 body {
                     margin: 0 !important;
@@ -575,10 +754,17 @@ class BookWebView(context: Context) : WebView(context) {
                     word-wrap: break-word;
                     will-change: transform;
                     transform: translate3d(0, 0, 0);
+                    -webkit-user-select: none !important;
+                    user-select: none !important;
+                    -webkit-touch-callout: none !important;
                 }
                 a, a:link, a:visited {
                     color: var(--reader-link, var(--theme-fallback-link, $link)) !important;
                     overflow-wrap: anywhere;
+                }
+                .moreader-bookmark {
+                    background-color: var(--reader-bookmark-bg, #2E5936) !important;
+                    border-radius: 3px;
                 }
                 img {
                     display: block !important;
@@ -609,7 +795,11 @@ $themeCss
                     var page = 0;
                     var totalPages = 1;
                     var pageWidth = 0;
+                    var pageHeight = 0;
                     var userNavigated = false;
+                    var selStart = -1;
+                    var selEnd = -1;
+                    var wordCharRegex = /[\p{L}\p{N}_'-]/u;
 
                     function layout(keepProgress) {
                         var oldTotal = totalPages;
@@ -620,6 +810,7 @@ $themeCss
                         if (w <= 0 || h <= 0) return false;
 
                         pageWidth = w;
+                        pageHeight = h;
                         root.style.setProperty('--page-w', w + 'px');
                         root.style.setProperty('--page-h', h + 'px');
 
@@ -653,18 +844,271 @@ $themeCss
                         return page + ':' + totalPages;
                     }
 
+                    var blockTags = {
+                        P: 1, DIV: 1, H1: 1, H2: 1, H3: 1, H4: 1, H5: 1, H6: 1,
+                        LI: 1, UL: 1, OL: 1, BLOCKQUOTE: 1, PRE: 1, SECTION: 1,
+                        ARTICLE: 1, HEADER: 1, FOOTER: 1, ASIDE: 1, MAIN: 1,
+                        TR: 1, TD: 1, TH: 1, DD: 1, DT: 1, FIGCAPTION: 1, FIGURE: 1,
+                        ADDRESS: 1, HR: 1, TABLE: 1, BODY: 1
+                    };
+
+                    function findBlockAncestor(node) {
+                        var el = node.parentElement;
+                        while (el && el !== document.body) {
+                            if (blockTags[el.tagName]) return el;
+                            el = el.parentElement;
+                        }
+                        return document.body;
+                    }
+
+                    function hasLineBreakBefore(node, blockRoot) {
+                        var cur = node;
+                        while (cur && cur !== blockRoot) {
+                            var prev = cur.previousSibling;
+                            while (prev) {
+                                if (prev.nodeType === Node.ELEMENT_NODE) {
+                                    if (prev.tagName === 'BR' || blockTags[prev.tagName]) return true;
+                                    if (prev.textContent && prev.textContent.length > 0) return false;
+                                } else if (prev.nodeType === Node.TEXT_NODE && prev.nodeValue && prev.nodeValue.length > 0) {
+                                    return false;
+                                }
+                                prev = prev.previousSibling;
+                            }
+                            cur = cur.parentNode;
+                        }
+                        return false;
+                    }
+
+                    function collectTextNodes() {
+                        var nodes = [];
+                        if (!document.body) return { nodes: nodes, fullText: '' };
+                        var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
+                            acceptNode: function(node) {
+                                var p = node.parentElement;
+                                if (!p) return NodeFilter.FILTER_REJECT;
+                                var tag = p.tagName;
+                                if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') {
+                                    return NodeFilter.FILTER_REJECT;
+                                }
+                                return node.nodeValue && node.nodeValue.length > 0
+                                    ? NodeFilter.FILTER_ACCEPT
+                                    : NodeFilter.FILTER_SKIP;
+                            }
+                        });
+                        var offset = 0;
+                        var parts = [];
+                        var lastBlockEl = null;
+                        var blockId = 0;
+                        var n;
+                        while ((n = walker.nextNode())) {
+                            var val = n.nodeValue;
+                            var len = val.length;
+                            var blockEl = findBlockAncestor(n);
+                            if (lastBlockEl !== null && (blockEl !== lastBlockEl || hasLineBreakBefore(n, blockEl))) {
+                                blockId++;
+                            }
+                            lastBlockEl = blockEl;
+                            nodes.push({ node: n, start: offset, end: offset + len, blockId: blockId });
+                            parts.push(val);
+                            offset += len;
+                        }
+                        return { nodes: nodes, fullText: parts.join('') };
+                    }
+
+                    function getBlockBoundsForOffset(nodes, idx) {
+                        var targetBlock = -1;
+                        for (var i = 0; i < nodes.length; i++) {
+                            if (idx >= nodes[i].start && idx < nodes[i].end) {
+                                targetBlock = nodes[i].blockId;
+                                break;
+                            }
+                        }
+                        if (targetBlock < 0) return { start: 0, end: nodes.length ? nodes[nodes.length - 1].end : 0 };
+                        var blockStart = -1;
+                        var blockEnd = 0;
+                        for (var j = 0; j < nodes.length; j++) {
+                            if (nodes[j].blockId === targetBlock) {
+                                if (blockStart < 0) blockStart = nodes[j].start;
+                                blockEnd = nodes[j].end;
+                            }
+                        }
+                        return { start: blockStart < 0 ? 0 : blockStart, end: blockEnd };
+                    }
+
+                    function locatePosition(nodes, offset, preferEnd) {
+                        if (!nodes.length) return null;
+                        var clamped = Math.max(0, offset);
+                        for (var i = 0; i < nodes.length; i++) {
+                            var entry = nodes[i];
+                            if (preferEnd ? (clamped <= entry.end) : (clamped < entry.end)) {
+                                return {
+                                    node: entry.node,
+                                    offset: Math.max(0, Math.min(entry.node.nodeValue.length, clamped - entry.start))
+                                };
+                            }
+                        }
+                        var last = nodes[nodes.length - 1];
+                        return { node: last.node, offset: last.node.nodeValue.length };
+                    }
+
+                    function caretOffsetAtPoint(x, y, collected) {
+                        var range = null;
+                        if (document.caretRangeFromPoint) {
+                            range = document.caretRangeFromPoint(x, y);
+                        } else if (document.caretPositionFromPoint) {
+                            var pos = document.caretPositionFromPoint(x, y);
+                            if (pos) {
+                                range = document.createRange();
+                                range.setStart(pos.offsetNode, pos.offset);
+                            }
+                        }
+                        if (!range) return -1;
+
+                        var container = range.startContainer;
+                        var localOffset = range.startOffset;
+                        var nodes = collected.nodes;
+
+                        if (container && container.nodeType === Node.TEXT_NODE) {
+                            for (var i = 0; i < nodes.length; i++) {
+                                if (nodes[i].node === container) {
+                                    return nodes[i].start + Math.min(localOffset, container.nodeValue.length);
+                                }
+                            }
+                        }
+
+                        // Fallback: ближайший текстовый узел в пределах строки
+                        var bestDist = 48;
+                        var bestOffset = -1;
+                        for (var j = 0; j < nodes.length; j++) {
+                            var r = document.createRange();
+                            r.selectNodeContents(nodes[j].node);
+                            var rect = r.getBoundingClientRect();
+                            if (rect.width <= 0 || rect.height <= 0) continue;
+                            if (rect.right < 0 || rect.left > pageWidth) continue;
+                            var dy = y < rect.top ? (rect.top - y) : (y > rect.bottom ? (y - rect.bottom) : 0);
+                            var dx = x < rect.left ? (rect.left - x) : (x > rect.right ? (x - rect.right) : 0);
+                            var dist = Math.hypot(dx, dy);
+                            if (dist < bestDist) {
+                                bestDist = dist;
+                                var frac = rect.width > 0 ? Math.max(0, Math.min(1, (x - rect.left) / rect.width)) : 0;
+                                bestOffset = nodes[j].start + Math.round(frac * nodes[j].node.nodeValue.length);
+                            }
+                        }
+                        return bestOffset;
+                    }
+
+                    function buildSelectionJson(startOff, endOff, collected) {
+                        var nodes = collected.nodes;
+                        var totalLen = collected.fullText.length;
+                        if (!nodes.length || totalLen === 0) return '';
+                        var s = Math.max(0, Math.min(totalLen - 1, startOff));
+                        var e = Math.max(s + 1, Math.min(totalLen, endOff));
+
+                        var textParts = [];
+                        var prevBlockId = -1;
+                        var rects = [];
+                        for (var i = 0; i < nodes.length; i++) {
+                            var entry = nodes[i];
+                            if (entry.end <= s || entry.start >= e) continue;
+                            var localStart = Math.max(0, s - entry.start);
+                            var localEnd = Math.min(entry.node.nodeValue.length, e - entry.start);
+                            if (localEnd <= localStart) continue;
+
+                            var sliceText = entry.node.nodeValue.substring(localStart, localEnd);
+                            if (prevBlockId >= 0 && entry.blockId !== prevBlockId) {
+                                textParts.push('\n');
+                            }
+                            textParts.push(sliceText);
+                            prevBlockId = entry.blockId;
+
+                            var nodeRange = document.createRange();
+                            nodeRange.setStart(entry.node, localStart);
+                            nodeRange.setEnd(entry.node, localEnd);
+                            var clientRects = nodeRange.getClientRects();
+                            for (var j = 0; j < clientRects.length; j++) {
+                                var r = clientRects[j];
+                                if (r.width < 1 || r.height < 1) continue;
+                                if (r.right <= 0 || r.left >= pageWidth || r.bottom <= 0 || r.top >= pageHeight) continue;
+                                rects.push({
+                                    l: Math.max(0, r.left),
+                                    t: Math.max(0, r.top),
+                                    r: Math.min(pageWidth, r.right),
+                                    b: Math.min(pageHeight, r.bottom)
+                                });
+                            }
+                        }
+
+                        var text = textParts.join('');
+                        if (!text || !text.trim() || !rects.length) return '';
+
+                        selStart = s;
+                        selEnd = e;
+                        var first = rects[0];
+                        var last = rects[rects.length - 1];
+                        return JSON.stringify({
+                            text: text,
+                            startOffset: s,
+                            endOffset: e,
+                            rects: rects,
+                            startHandle: { x: first.l, y: first.b, h: first.b - first.t },
+                            endHandle: { x: last.r, y: last.b, h: last.b - last.t }
+                        });
+                    }
+
+                    function goToOffsetInternal(charOffset) {
+                        if (pageWidth <= 0) layout(false);
+                        var collected = collectTextNodes();
+                        var totalLen = collected.fullText.length;
+                        if (!collected.nodes.length || totalLen === 0) return state();
+                        var s = Math.max(0, Math.min(totalLen - 1, charOffset));
+                        var e = Math.min(totalLen, s + 1);
+                        var startPos = locatePosition(collected.nodes, s, false);
+                        var endPos = locatePosition(collected.nodes, e, true);
+                        if (!startPos || !endPos) return state();
+                        var range = document.createRange();
+                        range.setStart(startPos.node, startPos.offset);
+                        range.setEnd(endPos.node, endPos.offset);
+                        var rects = range.getClientRects();
+                        var rect = rects.length > 0 ? rects[0] : range.getBoundingClientRect();
+                        if (rect && (rect.width > 0 || rect.height > 0)) {
+                            var absX = rect.left + page * pageWidth;
+                            var target = Math.max(0, Math.min(totalPages - 1, Math.floor((absX + 2) / pageWidth)));
+                            page = target;
+                            applyTransform(-page * pageWidth, 0);
+                        }
+                        return state();
+                    }
+
+                    function unwrapBookmarks() {
+                        var marks = document.querySelectorAll('span.moreader-bookmark');
+                        for (var i = 0; i < marks.length; i++) {
+                            var span = marks[i];
+                            var parent = span.parentNode;
+                            if (!parent) continue;
+                            while (span.firstChild) {
+                                parent.insertBefore(span.firstChild, span);
+                            }
+                            parent.removeChild(span);
+                            parent.normalize();
+                        }
+                    }
+
                     window.__moreader = {
-                        init: function(goToLast, startPage, startFraction) {
+                        init: function(goToLast, startPage, startFraction, startOffset) {
                             if (!layout(false)) return state();
                             if (!userNavigated) {
                                 if (goToLast) {
                                     page = Math.max(0, totalPages - 1);
+                                    applyTransform(-page * pageWidth, 0);
+                                } else if (typeof startOffset === 'number' && startOffset >= 0) {
+                                    return goToOffsetInternal(startOffset);
                                 } else if (typeof startFraction === 'number' && startFraction >= 0) {
                                     page = Math.max(0, Math.min(totalPages - 1, Math.round(startFraction * Math.max(0, totalPages - 1))));
+                                    applyTransform(-page * pageWidth, 0);
                                 } else if (typeof startPage === 'number' && startPage > 0) {
                                     page = Math.max(0, Math.min(totalPages - 1, startPage));
+                                    applyTransform(-page * pageWidth, 0);
                                 }
-                                applyTransform(-page * pageWidth, 0);
                             }
                             return state();
                         },
@@ -685,6 +1129,102 @@ $themeCss
                         },
                         goToPage: function(p) {
                             return this.animateToPage(p, 0);
+                        },
+                        goToOffset: function(charOffset) {
+                            userNavigated = true;
+                            return goToOffsetInternal(charOffset);
+                        },
+                        selectWordAt: function(x, y) {
+                            if (pageWidth <= 0) layout(false);
+                            var collected = collectTextNodes();
+                            var full = collected.fullText;
+                            if (!full.length) return '';
+                            var off = caretOffsetAtPoint(x, y, collected);
+                            if (off < 0) return '';
+                            var idx = Math.max(0, Math.min(full.length - 1, off));
+                            var bounds = getBlockBoundsForOffset(collected.nodes, idx);
+                            if (!wordCharRegex.test(full[idx])) {
+                                if (idx > bounds.start && wordCharRegex.test(full[idx - 1])) {
+                                    idx = idx - 1;
+                                } else {
+                                    var found = -1;
+                                    for (var d = 1; d <= 12; d++) {
+                                        if (idx + d < bounds.end && wordCharRegex.test(full[idx + d])) { found = idx + d; break; }
+                                        if (idx - d >= bounds.start && wordCharRegex.test(full[idx - d])) { found = idx - d; break; }
+                                    }
+                                    if (found < 0) return '';
+                                    idx = found;
+                                }
+                            }
+                            var s = idx;
+                            var e = idx + 1;
+                            while (s > bounds.start && wordCharRegex.test(full[s - 1])) s--;
+                            while (e < bounds.end && wordCharRegex.test(full[e])) e++;
+                            return buildSelectionJson(s, e, collected);
+                        },
+                        updateSelectionHandle: function(isStart, x, y) {
+                            if (selStart < 0 || selEnd <= selStart) return '';
+                            var collected = collectTextNodes();
+                            var full = collected.fullText;
+                            if (!full.length) return '';
+                            var off = caretOffsetAtPoint(x, y, collected);
+                            if (off < 0) return buildSelectionJson(selStart, selEnd, collected);
+                            var s = selStart;
+                            var e = selEnd;
+                            if (isStart) {
+                                s = Math.max(0, Math.min(off, e - 1));
+                            } else {
+                                e = Math.min(full.length, Math.max(off, s + 1));
+                            }
+                            return buildSelectionJson(s, e, collected);
+                        },
+                        clearSelection: function() {
+                            selStart = -1;
+                            selEnd = -1;
+                        },
+                        applyBookmarks: function(list) {
+                            unwrapBookmarks();
+                            if (!list || !list.length) return;
+                            var sorted = list.slice().sort(function(a, b) { return b.start - a.start; });
+                            var collected = collectTextNodes();
+                            var nodes = collected.nodes;
+                            for (var k = 0; k < sorted.length; k++) {
+                                var bm = sorted[k];
+                                var bs = Math.max(0, bm.start);
+                                var be = Math.max(bs, bm.end);
+                                if (be <= bs) continue;
+                                for (var i = nodes.length - 1; i >= 0; i--) {
+                                    var entry = nodes[i];
+                                    if (entry.end <= bs || entry.start >= be) continue;
+                                    var localStart = Math.max(0, bs - entry.start);
+                                    var localEnd = Math.min(entry.node.nodeValue.length, be - entry.start);
+                                    if (localEnd <= localStart) continue;
+                                    var textNode = entry.node;
+                                    if (localEnd < textNode.nodeValue.length) {
+                                        textNode.splitText(localEnd);
+                                    }
+                                    var targetNode = localStart > 0 ? textNode.splitText(localStart) : textNode;
+                                    var span = document.createElement('span');
+                                    span.className = 'moreader-bookmark';
+                                    span.setAttribute('data-bookmark-id', bm.id);
+                                    targetNode.parentNode.insertBefore(span, targetNode);
+                                    span.appendChild(targetNode);
+                                }
+                                // Обновляем карту узлов для следующих (более ранних) закладок, если нужно
+                                collected = collectTextNodes();
+                                nodes = collected.nodes;
+                            }
+                        },
+                        hitTestBookmark: function(x, y) {
+                            var el = document.elementFromPoint(x, y);
+                            var mark = el && el.closest ? el.closest('.moreader-bookmark') : null;
+                            if (!mark) return '';
+                            var rect = mark.getBoundingClientRect();
+                            return JSON.stringify({
+                                id: mark.getAttribute('data-bookmark-id') || '',
+                                x: rect.left + rect.width / 2,
+                                y: rect.top
+                            });
                         }
                     };
 
@@ -693,7 +1233,7 @@ $themeCss
                         if (!document.documentElement.lang && docLang) {
                             document.documentElement.lang = docLang;
                         }
-                        window.__moreader.init($jumpToLastPage, $startPage, $startFractionJs);
+                        window.__moreader.init($jumpToLastPage, $startPage, $startFractionJs, $startOffsetJs);
                     });
                     window.addEventListener('load', function() {
                         layout(true);

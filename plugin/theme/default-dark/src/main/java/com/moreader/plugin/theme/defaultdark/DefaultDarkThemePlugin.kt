@@ -43,6 +43,7 @@ class DefaultDarkThemePlugin : ReaderPlugin, ThemeProvider {
                 linkHex = "#86EFAC",
                 buttonBgHex = "#4CAF50",
                 buttonTextHex = "#121212",
+                bookmarkHighlightHex = "#2E5936",
                 fontFamily = "Roboto",
                 fontSizePx = 15,
                 lineHeight = 1.2f,

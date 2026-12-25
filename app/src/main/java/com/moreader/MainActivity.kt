@@ -1,6 +1,7 @@
 package com.moreader
 
 import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
@@ -67,17 +68,27 @@ import androidx.core.net.toUri
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import com.moreader.core.BookmarkRecord
 import com.moreader.core.CoreEvent
 import com.moreader.core.PluginHost
 import com.moreader.core.ReaderCssCodec
+import com.moreader.core.TextActionOutcome
+import com.moreader.core.TextActionPlugin
+import com.moreader.core.TextSelectionContext
 import com.moreader.epub.readium.ReadiumEpubPlugin
+import com.moreader.plugin.bookmarks.DefaultBookmarksPlugin
 import com.moreader.plugin.catalog.opds.DefaultOpdsPlugin
 import com.moreader.plugin.parser.fb2.Fb2Plugin
 import com.moreader.plugin.renderer.webview.BookReaderView
+import com.moreader.plugin.renderer.webview.ChapterBookmarkRange
+import com.moreader.plugin.renderer.webview.ReaderTextSelection
 import com.moreader.plugin.reviews.DefaultReviewsPlugin
 import com.moreader.plugin.storage.sqlite.SqliteStoragePlugin
+import com.moreader.plugin.textaction.copy.CopyTextActionPlugin
+import com.moreader.plugin.textaction.translate.TranslateTextActionPlugin
 import com.moreader.plugin.theme.defaultdark.DefaultDarkThemePlugin
 import com.moreader.plugin.theme.defaultlight.DefaultLightThemePlugin
+import com.moreader.plugin.translator.google.GoogleTranslatorPlugin
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -175,6 +186,10 @@ class MainActivity : ComponentActivity() {
         host.loadPlugin(DefaultOpdsPlugin())
         host.loadPlugin(SqliteStoragePlugin(applicationContext))
         host.loadPlugin(DefaultReviewsPlugin())
+        host.loadPlugin(DefaultBookmarksPlugin())
+        host.loadPlugin(GoogleTranslatorPlugin())
+        host.loadPlugin(CopyTextActionPlugin())
+        host.loadPlugin(TranslateTextActionPlugin())
 
         val syncManager = LibrarySyncManager(applicationContext, host, libraryStore)
         val screenRegistry = createPluginScreenRegistry()
@@ -187,6 +202,9 @@ class MainActivity : ComponentActivity() {
             LaunchedEffect(settings.pluginValues) {
                 host.preferredStorageDriver =
                     settings.pluginValues[DefaultReviewsPlugin.PLUGIN_ID]?.get("storageDriver")
+                host.preferredTranslatorEngine =
+                    settings.pluginValues[TranslateTextActionPlugin.PLUGIN_ID]
+                        ?.get(TranslateTextActionPlugin.KEY_TRANSLATOR_ENGINE)
             }
 
             val effectiveThemeId = if (settings.appearance.useSystemTheme) {
@@ -709,6 +727,140 @@ class MainActivity : ComponentActivity() {
 
                             key(active.bookId, active.fileUri) {
                                 var readerViewRef by remember { mutableStateOf<BookReaderView?>(null) }
+                                var bookBookmarks by remember { mutableStateOf<List<BookmarkRecord>>(emptyList()) }
+                                var activeSelection by remember { mutableStateOf<ReaderTextSelection?>(null) }
+                                var tappedBookmark by remember { mutableStateOf<BookmarkRecord?>(null) }
+                                var translationState by remember { mutableStateOf<TranslationOverlayState?>(null) }
+                                var lastTranslateRequest by remember {
+                                    mutableStateOf<Pair<TextActionPlugin, TextSelectionContext>?>(null)
+                                }
+                                var bookmarksListVisible by remember { mutableStateOf(false) }
+                                var readerToast by remember { mutableStateOf<String?>(null) }
+                                val textActionPlugins = remember(host) { host.getTextActionPlugins() }
+                                val bookmarkPlugin = remember(host) { host.getActiveBookmarkPlugin() }
+
+                                LaunchedEffect(active.bookId, bookmarkPlugin) {
+                                    if (bookmarkPlugin != null) {
+                                        bookBookmarks = withContext(Dispatchers.IO) {
+                                            bookmarkPlugin.getBookmarksForBook(active.bookId)
+                                        }
+                                    }
+                                }
+
+                                LaunchedEffect(bookBookmarks, readerViewRef) {
+                                    readerViewRef?.refreshBookmarks()
+                                }
+
+                                LaunchedEffect(readerToast) {
+                                    if (readerToast != null) {
+                                        delay(1_800.milliseconds)
+                                        readerToast = null
+                                    }
+                                }
+
+                                BackHandler(
+                                    enabled = bookmarksListVisible ||
+                                        translationState != null ||
+                                        tappedBookmark != null ||
+                                        activeSelection != null
+                                ) {
+                                    when {
+                                        bookmarksListVisible -> bookmarksListVisible = false
+                                        translationState != null -> translationState = null
+                                        tappedBookmark != null -> tappedBookmark = null
+                                        activeSelection != null -> {
+                                            readerViewRef?.clearSelection()
+                                            activeSelection = null
+                                        }
+                                    }
+                                }
+
+                                fun copyToClipboard(text: String) {
+                                    val cm = getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager
+                                    cm?.setPrimaryClip(ClipData.newPlainText("MOReader", text))
+                                    if (!settings.notifications.hideAll) {
+                                        readerToast = getString(R.string.text_copied)
+                                    }
+                                }
+
+                                fun runTextAction(action: TextActionPlugin, selectionCtx: TextSelectionContext) {
+                                    val actionSettings = settings.pluginValues[action.id].orEmpty()
+                                    val isTranslateAction = action.actionId == TranslateTextActionPlugin.ACTION_ID
+                                    if (isTranslateAction) {
+                                        lastTranslateRequest = action to selectionCtx
+                                        translationState = TranslationOverlayState(
+                                            originalText = selectionCtx.selectedText,
+                                            isLoading = true
+                                        )
+                                    }
+                                    scope.launch {
+                                        try {
+                                            val outcome = withContext(Dispatchers.IO) {
+                                                action.execute(selectionCtx, actionSettings)
+                                            }
+                                            when (outcome) {
+                                                is TextActionOutcome.CopyToClipboard -> copyToClipboard(outcome.text)
+                                                is TextActionOutcome.BookmarkSaved -> {
+                                                    if (bookmarkPlugin != null) {
+                                                        bookBookmarks = withContext(Dispatchers.IO) {
+                                                            bookmarkPlugin.getBookmarksForBook(active.bookId)
+                                                        }
+                                                    }
+                                                    if (!settings.notifications.hideAll) {
+                                                        readerToast = getString(R.string.bookmark_added)
+                                                    }
+                                                }
+                                                is TextActionOutcome.TranslationReady -> {
+                                                    translationState = TranslationOverlayState(
+                                                        originalText = outcome.result.originalText,
+                                                        isLoading = false,
+                                                        result = outcome.result
+                                                    )
+                                                }
+                                                is TextActionOutcome.Message -> {
+                                                    if ((outcome.isError && settings.notifications.canShowErrors) ||
+                                                        (!outcome.isError && !settings.notifications.hideAll)
+                                                    ) {
+                                                        readerToast = outcome.text
+                                                    }
+                                                }
+                                                TextActionOutcome.Done -> Unit
+                                            }
+                                        } catch (e: CancellationException) {
+                                            throw e
+                                        } catch (e: Throwable) {
+                                            val msg = ErrorLocalizer.format(this@MainActivity, e)
+                                            if (isTranslateAction) {
+                                                translationState = TranslationOverlayState(
+                                                    originalText = selectionCtx.selectedText,
+                                                    isLoading = false,
+                                                    error = msg
+                                                )
+                                            } else if (settings.notifications.canShowErrors) {
+                                                readerToast = msg
+                                            }
+                                        }
+                                    }
+                                }
+
+                                val bookmarksProvider: (Int) -> List<ChapterBookmarkRange> = { ch ->
+                                    bookBookmarks
+                                        .filter { it.chapterIndex == ch }
+                                        .map { ChapterBookmarkRange(it.id, it.startOffset, it.endOffset) }
+                                }
+                                val selectionChangedHandler: (ReaderTextSelection?) -> Unit = { sel ->
+                                    activeSelection = sel
+                                    if (sel != null) {
+                                        readerOverlayVisible = false
+                                    }
+                                }
+                                val bookmarkTapHandler: (com.moreader.plugin.renderer.webview.BookmarkTapInfo) -> Unit = { tap ->
+                                    val found = bookBookmarks.firstOrNull { it.id == tap.bookmarkId }
+                                    if (found != null) {
+                                        readerOverlayVisible = false
+                                        tappedBookmark = found
+                                    }
+                                }
 
                                 Box(modifier = Modifier.fillMaxSize()) {
                                     Column(modifier = Modifier.fillMaxSize()) {
@@ -727,6 +879,9 @@ class MainActivity : ComponentActivity() {
                                                         onBrightnessDragStart = handleBrightnessDragStart
                                                         onBrightnessDelta = handleBrightnessDelta
                                                         onBrightnessDragEnd = handleBrightnessDragEnd
+                                                        chapterBookmarksProvider = bookmarksProvider
+                                                        onSelectionChanged = selectionChangedHandler
+                                                        onBookmarkTapped = bookmarkTapHandler
                                                         onPositionChanged = { chapter, page, totalPages ->
                                                             val percent = calculateBookProgressPercent(
                                                                 document = active.document,
@@ -769,6 +924,9 @@ class MainActivity : ComponentActivity() {
                                                     view.onBrightnessDragStart = handleBrightnessDragStart
                                                     view.onBrightnessDelta = handleBrightnessDelta
                                                     view.onBrightnessDragEnd = handleBrightnessDragEnd
+                                                    view.chapterBookmarksProvider = bookmarksProvider
+                                                    view.onSelectionChanged = selectionChangedHandler
+                                                    view.onBookmarkTapped = bookmarkTapHandler
                                                 },
                                                 onRelease = { view ->
                                                     if (readerViewRef === view) readerViewRef = null
@@ -882,6 +1040,32 @@ class MainActivity : ComponentActivity() {
                                         }
                                     }
 
+                                    // Контекстная панель плагинов работы с выделенным текстом
+                                    activeSelection?.let { sel ->
+                                        val selectionCtx = TextSelectionContext(
+                                            bookId = active.bookId,
+                                            bookTitle = overlayTitle,
+                                            chapterIndex = sel.chapterIndex,
+                                            pageIndex = sel.pageIndex,
+                                            totalPagesInChapter = sel.totalPagesInChapter,
+                                            selectedText = sel.text,
+                                            startOffset = sel.startOffset,
+                                            endOffset = sel.endOffset,
+                                            bookLanguage = active.document.language
+                                        )
+                                        val availableActions = textActionPlugins.filter { it.isAvailable(selectionCtx) }
+                                        TextSelectionContextMenu(
+                                            selection = sel,
+                                            actions = availableActions,
+                                            tokens = tokens,
+                                            onActionClick = { action ->
+                                                readerViewRef?.clearSelection()
+                                                activeSelection = null
+                                                runTextAction(action, selectionCtx)
+                                            }
+                                        )
+                                    }
+
                                     ReaderOverlay(
                                         visible = readerOverlayVisible,
                                         bookTitle = overlayTitle,
@@ -923,8 +1107,114 @@ class MainActivity : ComponentActivity() {
                                                 chapterIndex = target.chapterIndex,
                                                 pageFraction = target.pageFractionInChapter
                                             )
+                                        },
+                                        onOpenBookmarks = if (bookmarkPlugin != null) {
+                                            {
+                                                readerOverlayVisible = false
+                                                bookmarksListVisible = true
+                                            }
+                                        } else {
+                                            null
                                         }
                                     )
+
+                                    tappedBookmark?.let { bm ->
+                                        BookmarkDeleteOverlay(
+                                            bookmark = bm,
+                                            tokens = tokens,
+                                            onConfirmDelete = {
+                                                tappedBookmark = null
+                                                scope.launch {
+                                                    if (bookmarkPlugin != null) {
+                                                        withContext(Dispatchers.IO) {
+                                                            bookmarkPlugin.deleteBookmark(bm.id)
+                                                        }
+                                                        bookBookmarks = withContext(Dispatchers.IO) {
+                                                            bookmarkPlugin.getBookmarksForBook(active.bookId)
+                                                        }
+                                                        if (!settings.notifications.hideAll) {
+                                                            readerToast = getString(R.string.bookmark_deleted)
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                            onDismiss = { tappedBookmark = null }
+                                        )
+                                    }
+
+                                    translationState?.let { tState ->
+                                        TranslationOverlay(
+                                            state = tState,
+                                            tokens = tokens,
+                                            onCopyTranslation = { copyToClipboard(it) },
+                                            onRetry = {
+                                                lastTranslateRequest?.let { [action, ctx] ->
+                                                    runTextAction(action, ctx)
+                                                }
+                                            },
+                                            onDismiss = { translationState = null }
+                                        )
+                                    }
+
+                                    if (bookmarksListVisible) {
+                                        BookBookmarksOverlay(
+                                            bookTitle = overlayTitle,
+                                            bookmarks = bookBookmarks,
+                                            tokens = tokens,
+                                            onBookmarkSelect = { bm ->
+                                                bookmarksListVisible = false
+                                                readerViewRef?.jumpToBookmark(
+                                                    chapterIndex = bm.chapterIndex,
+                                                    startOffset = bm.startOffset,
+                                                    fallbackPage = bm.pageIndex
+                                                )
+                                            },
+                                            onUpdateNote = { bm, note ->
+                                                scope.launch {
+                                                    if (bookmarkPlugin != null) {
+                                                        withContext(Dispatchers.IO) {
+                                                            bookmarkPlugin.updateBookmarkNote(bm.id, note)
+                                                        }
+                                                        bookBookmarks = withContext(Dispatchers.IO) {
+                                                            bookmarkPlugin.getBookmarksForBook(active.bookId)
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                            onDeleteBookmark = { bm ->
+                                                scope.launch {
+                                                    if (bookmarkPlugin != null) {
+                                                        withContext(Dispatchers.IO) {
+                                                            bookmarkPlugin.deleteBookmark(bm.id)
+                                                        }
+                                                        bookBookmarks = withContext(Dispatchers.IO) {
+                                                            bookmarkPlugin.getBookmarksForBook(active.bookId)
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                            onDismiss = { bookmarksListVisible = false }
+                                        )
+                                    }
+
+                                    readerToast?.let { msg ->
+                                        val pillShape = RoundedCornerShape(18.dp)
+                                        Box(
+                                            modifier = Modifier
+                                                .align(Alignment.BottomCenter)
+                                                .padding(bottom = 44.dp, start = 20.dp, end = 20.dp)
+                                                .clip(pillShape)
+                                                .background(Color(tokens.surface).copy(alpha = 0.94f))
+                                                .border(1.dp, Color(tokens.accent).copy(alpha = 0.45f), pillShape)
+                                                .padding(horizontal = 14.dp, vertical = 8.dp)
+                                        ) {
+                                            Text(
+                                                text = msg,
+                                                color = Color(tokens.textPrimary),
+                                                fontSize = 13.sp
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }

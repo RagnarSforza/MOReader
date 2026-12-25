@@ -17,6 +17,7 @@ class ReaderCssCodecTest {
             linkHex = "#3730A3",
             buttonBgHex = "#4F46E5",
             buttonTextHex = "#FFFFFF",
+            bookmarkHighlightHex = "#FDE68A",
             fontFamily = "Georgia",
             fontSizePx = 22,
             lineHeight = 1.75f,
@@ -36,6 +37,7 @@ class ReaderCssCodecTest {
         assertEquals("#3730A3", parsed.linkHex)
         assertEquals("#4F46E5", parsed.buttonBgHex)
         assertEquals("#FFFFFF", parsed.buttonTextHex)
+        assertEquals("#FDE68A", parsed.bookmarkHighlightHex)
         assertEquals("Georgia", parsed.fontFamily)
         assertEquals(22, parsed.fontSizePx)
         assertEquals(1.75f, parsed.lineHeight, 0.01f)

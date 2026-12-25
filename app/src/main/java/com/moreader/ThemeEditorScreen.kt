@@ -471,6 +471,9 @@ private fun ReaderThemeEditorSection(
             },
             Triple(stringResource(R.string.theme_color_button_text), params.buttonTextHex) { hex: String ->
                 onParamsChange(params.copy(buttonTextHex = hex))
+            },
+            Triple(stringResource(R.string.theme_color_bookmark_bg), params.bookmarkHighlightHex) { hex: String ->
+                onParamsChange(params.copy(bookmarkHighlightHex = hex))
             }
         )
         rows.forEachIndexed { idx, [label, hex, apply] ->
