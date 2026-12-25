@@ -4,14 +4,21 @@ import androidx.annotation.StringRes
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -38,6 +45,8 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.moreader.core.MatchedReviews
 import com.moreader.core.ReviewRating
 import com.moreader.core.ReviewRecord
@@ -443,237 +452,273 @@ fun ReviewEditorDialog(
     }
     val canSave = hasValidTarget && (reviewText.isNotBlank() || selectedRating != null)
 
-    AlertDialog(
+    val dialogShape = RoundedCornerShape(20.dp)
+    val scrollState = rememberScrollState()
+
+    Dialog(
         onDismissRequest = onDismiss,
-        containerColor = surface,
-        titleContentColor = fg,
-        textContentColor = fg,
-        title = {
-            Text(
-                text = stringResource(
-                    if (editing == null) R.string.review_editor_title_new else R.string.review_editor_title_edit
-                ),
-                color = fg,
-                fontWeight = FontWeight.SemiBold
-            )
-        },
-        text = {
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false
+        )
+    ) {
+        Box(
+            contentAlignment = Alignment.TopCenter,
+            modifier = Modifier
+                .fillMaxSize()
+                .systemBarsPadding()
+                .imePadding()
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onDismiss
+                )
+                .padding(horizontal = 16.dp, vertical = 12.dp)
+        ) {
             Column(
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 480.dp)
-                    .verticalScroll(rememberScrollState())
+                    .widthIn(max = 520.dp)
+                    .clip(dialogShape)
+                    .background(surface)
+                    .border(1.dp, fg.copy(alpha = 0.12f), dialogShape)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {}
+                    )
+                    .padding(horizontal = 20.dp, vertical = 16.dp)
             ) {
-                // Выбор цели: Книга (с опцией «За всю серию») или Автор
                 Text(
-                    text = stringResource(R.string.review_target_label),
-                    color = fgSecondary,
-                    fontSize = 12.sp
+                    text = stringResource(
+                        if (editing == null) R.string.review_editor_title_new else R.string.review_editor_title_edit
+                    ),
+                    color = fg,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.SemiBold
                 )
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.fillMaxWidth()
+
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false)
+                        .verticalScroll(scrollState)
                 ) {
-                    val bookSelected = !isAuthorTarget
-                    ReviewChip(
-                        label = stringResource(R.string.reviews_type_book),
-                        selected = bookSelected,
-                        accent = accent,
-                        fg = fg,
-                        onClick = { isAuthorTarget = false }
+                    // Выбор цели: Книга (с опцией «За всю серию») или Автор
+                    Text(
+                        text = stringResource(R.string.review_target_label),
+                        color = fgSecondary,
+                        fontSize = 12.sp
                     )
-                    ReviewChip(
-                        label = stringResource(R.string.reviews_type_author),
-                        selected = isAuthorTarget,
-                        accent = accent,
-                        fg = fg,
-                        onClick = { isAuthorTarget = true }
-                    )
-                }
-
-                // Галочка «За всю серию» — доступна при оставлении отзыва для книги
-                if (!isAuthorTarget) {
                     Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { forWholeSeries = !forWholeSeries }
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        Checkbox(
-                            checked = forWholeSeries,
-                            onCheckedChange = { forWholeSeries = it },
-                            colors = CheckboxDefaults.colors(
-                                checkedColor = accent,
-                                uncheckedColor = fgSecondary,
-                                checkmarkColor = Color(tokens.buttonText)
-                            )
+                        val bookSelected = !isAuthorTarget
+                        ReviewChip(
+                            label = stringResource(R.string.reviews_type_book),
+                            selected = bookSelected,
+                            accent = accent,
+                            fg = fg,
+                            onClick = { isAuthorTarget = false }
                         )
-                        Text(
-                            text = stringResource(R.string.review_for_whole_series),
-                            color = fg,
-                            fontSize = 14.sp
+                        ReviewChip(
+                            label = stringResource(R.string.reviews_type_author),
+                            selected = isAuthorTarget,
+                            accent = accent,
+                            fg = fg,
+                            onClick = { isAuthorTarget = true }
                         )
                     }
-                }
 
-                when (effectiveType) {
-                    ReviewTargetType.BOOK -> {
-                        OutlinedTextField(
-                            value = bookTitle,
-                            onValueChange = { bookTitle = it },
-                            label = { Text(stringResource(R.string.review_book_title_label)) },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        OutlinedTextField(
-                            value = authorName,
-                            onValueChange = { authorName = it },
-                            label = { Text(stringResource(R.string.review_author_name_label)) },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
+                    // Галочка «За всю серию» — доступна при оставлении отзыва для книги
+                    if (!isAuthorTarget) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { forWholeSeries = !forWholeSeries }
+                        ) {
+                            Checkbox(
+                                checked = forWholeSeries,
+                                onCheckedChange = { forWholeSeries = it },
+                                colors = CheckboxDefaults.colors(
+                                    checkedColor = accent,
+                                    uncheckedColor = fgSecondary,
+                                    checkmarkColor = Color(tokens.buttonText)
+                                )
+                            )
+                            Text(
+                                text = stringResource(R.string.review_for_whole_series),
+                                color = fg,
+                                fontSize = 14.sp
+                            )
+                        }
                     }
-                    ReviewTargetType.SERIES -> {
-                        OutlinedTextField(
-                            value = seriesName,
-                            onValueChange = { seriesName = it },
-                            label = { Text(stringResource(R.string.review_series_name_label)) },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        OutlinedTextField(
-                            value = booksReadText,
-                            onValueChange = { input -> booksReadText = input.filter { it.isDigit() }.take(4) },
-                            label = { Text(stringResource(R.string.review_books_read_optional)) },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        OutlinedTextField(
-                            value = authorName,
-                            onValueChange = { authorName = it },
-                            label = { Text(stringResource(R.string.review_author_name_label)) },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    }
-                    ReviewTargetType.AUTHOR -> {
-                        if (target.authors.size > 1) {
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                target.authors.forEach { candidate ->
-                                    ReviewChip(
-                                        label = candidate,
-                                        selected = authorName == candidate,
-                                        accent = accent,
-                                        fg = fg,
-                                        onClick = { authorName = candidate }
-                                    )
+
+                    when (effectiveType) {
+                        ReviewTargetType.BOOK -> {
+                            OutlinedTextField(
+                                value = bookTitle,
+                                onValueChange = { bookTitle = it },
+                                label = { Text(stringResource(R.string.review_book_title_label)) },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            OutlinedTextField(
+                                value = authorName,
+                                onValueChange = { authorName = it },
+                                label = { Text(stringResource(R.string.review_author_name_label)) },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                        ReviewTargetType.SERIES -> {
+                            OutlinedTextField(
+                                value = seriesName,
+                                onValueChange = { seriesName = it },
+                                label = { Text(stringResource(R.string.review_series_name_label)) },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            OutlinedTextField(
+                                value = booksReadText,
+                                onValueChange = { input -> booksReadText = input.filter { it.isDigit() }.take(4) },
+                                label = { Text(stringResource(R.string.review_books_read_optional)) },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            OutlinedTextField(
+                                value = authorName,
+                                onValueChange = { authorName = it },
+                                label = { Text(stringResource(R.string.review_author_name_label)) },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                        ReviewTargetType.AUTHOR -> {
+                            if (target.authors.size > 1) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    target.authors.forEach { candidate ->
+                                        ReviewChip(
+                                            label = candidate,
+                                            selected = authorName == candidate,
+                                            accent = accent,
+                                            fg = fg,
+                                            onClick = { authorName = candidate }
+                                        )
+                                    }
                                 }
                             }
+                            OutlinedTextField(
+                                value = authorName,
+                                onValueChange = { authorName = it },
+                                label = { Text(stringResource(R.string.review_author_name_label)) },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
                         }
-                        OutlinedTextField(
-                            value = authorName,
-                            onValueChange = { authorName = it },
-                            label = { Text(stringResource(R.string.review_author_name_label)) },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
                     }
-                }
 
-                // Опциональная 5-балльная оценка
-                Text(
-                    text = stringResource(R.string.review_rating_label),
-                    color = fgSecondary,
-                    fontSize = 12.sp
-                )
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    ReviewRating.entries.forEach { rating ->
-                        val isSelected = selectedRating == rating
-                        val ratingColor = rating.tintColor(tokens)
-                        ReviewChip(
-                            label = "${rating.score} · ${stringResource(rating.labelResId())}",
-                            selected = isSelected,
-                            accent = ratingColor,
-                            fg = fg,
-                            onClick = {
-                                selectedRating = if (isSelected) null else rating
-                            }
-                        )
-                    }
-                }
-
-                OutlinedTextField(
-                    value = reviewText,
-                    onValueChange = { reviewText = it },
-                    label = { Text(stringResource(R.string.review_text_label)) },
-                    placeholder = { Text(stringResource(R.string.review_text_placeholder)) },
-                    minLines = 3,
-                    maxLines = 6,
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
-        },
-        confirmButton = {
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                if (editing != null && onDelete != null) {
-                    TextButton(onClick = { onDelete(editing) }) {
-                        Text(stringResource(R.string.action_delete), color = errorColor)
-                    }
-                }
-                TextButton(
-                    enabled = canSave,
-                    onClick = {
-                        val now = System.currentTimeMillis()
-                        val record = ReviewRecord(
-                            id = editing?.id.orEmpty(),
-                            targetType = effectiveType,
-                            bookTitle = if (effectiveType == ReviewTargetType.BOOK) bookTitle.trim() else null,
-                            bookId = if (effectiveType == ReviewTargetType.BOOK) {
-                                editing?.bookId ?: target.bookId
-                            } else {
-                                null
-                            },
-                            authorName = authorName.trim().ifBlank { null },
-                            seriesName = if (effectiveType == ReviewTargetType.SERIES) {
-                                seriesName.trim()
-                            } else {
-                                target.seriesName?.trim()?.ifBlank { null }
-                            },
-                            booksReadCount = if (effectiveType == ReviewTargetType.SERIES) {
-                                booksReadText.toIntOrNull()?.takeIf { it > 0 }
-                            } else {
-                                null
-                            },
-                            rating = selectedRating,
-                            text = reviewText.trim(),
-                            createdAt = editing?.createdAt ?: now,
-                            updatedAt = now
-                        )
-                        onSave(record)
-                    }
-                ) {
+                    // Опциональная 5-балльная оценка
                     Text(
-                        text = stringResource(R.string.action_save),
-                        color = if (canSave) accent else fgSecondary.copy(alpha = 0.5f)
+                        text = stringResource(R.string.review_rating_label),
+                        color = fgSecondary,
+                        fontSize = 12.sp
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        ReviewRating.entries.forEach { rating ->
+                            val isSelected = selectedRating == rating
+                            val ratingColor = rating.tintColor(tokens)
+                            ReviewChip(
+                                label = "${rating.score} · ${stringResource(rating.labelResId())}",
+                                selected = isSelected,
+                                accent = ratingColor,
+                                fg = fg,
+                                onClick = {
+                                    selectedRating = if (isSelected) null else rating
+                                }
+                            )
+                        }
+                    }
+
+                    // Фиксированная высота поля с собственным скроллом, чтобы модалка не прыгала при вводе текста
+                    OutlinedTextField(
+                        value = reviewText,
+                        onValueChange = { reviewText = it },
+                        label = { Text(stringResource(R.string.review_text_label)) },
+                        placeholder = { Text(stringResource(R.string.review_text_placeholder)) },
+                        singleLine = false,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(124.dp)
                     )
                 }
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text(stringResource(R.string.action_cancel), color = fg)
+
+                Row(
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    TextButton(onClick = onDismiss) {
+                        Text(stringResource(R.string.action_cancel), color = fg)
+                    }
+                    if (editing != null && onDelete != null) {
+                        TextButton(onClick = { onDelete(editing) }) {
+                            Text(stringResource(R.string.action_delete), color = errorColor)
+                        }
+                    }
+                    TextButton(
+                        enabled = canSave,
+                        onClick = {
+                            val now = System.currentTimeMillis()
+                            val record = ReviewRecord(
+                                id = editing?.id.orEmpty(),
+                                targetType = effectiveType,
+                                bookTitle = if (effectiveType == ReviewTargetType.BOOK) bookTitle.trim() else null,
+                                bookId = if (effectiveType == ReviewTargetType.BOOK) {
+                                    editing?.bookId ?: target.bookId
+                                } else {
+                                    null
+                                },
+                                authorName = authorName.trim().ifBlank { null },
+                                seriesName = if (effectiveType == ReviewTargetType.SERIES) {
+                                    seriesName.trim()
+                                } else {
+                                    target.seriesName?.trim()?.ifBlank { null }
+                                },
+                                booksReadCount = if (effectiveType == ReviewTargetType.SERIES) {
+                                    booksReadText.toIntOrNull()?.takeIf { it > 0 }
+                                } else {
+                                    null
+                                },
+                                rating = selectedRating,
+                                text = reviewText.trim(),
+                                createdAt = editing?.createdAt ?: now,
+                                updatedAt = now
+                            )
+                            onSave(record)
+                        }
+                    ) {
+                        Text(
+                            text = stringResource(R.string.action_save),
+                            color = if (canSave) accent else fgSecondary.copy(alpha = 0.5f)
+                        )
+                    }
+                }
             }
         }
-    )
+    }
 }
 
 @Composable

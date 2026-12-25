@@ -53,6 +53,9 @@ class JsonSettingsStore(context: Context) : SettingsStore {
             put("scanDirectories", JSONArray(s.library.scanDirectories))
             put("showProgress", s.library.showProgress)
             put("showReaderProgress", s.library.showReaderProgress)
+            put("showReaderPercent", s.library.showReaderPercent)
+            put("showReaderTotalPages", s.library.showReaderTotalPages)
+            put("showReaderChapterPages", s.library.showReaderChapterPages)
             put("viewMode", s.library.viewMode.name)
             put("gridColumns", s.library.gridColumns.coerceIn(2, 5))
             put("defaultSort", s.library.defaultSort.name)
@@ -106,12 +109,23 @@ class JsonSettingsStore(context: Context) : SettingsStore {
             scanOnStartup = lObj.optBoolean("scanOnStartup", defL.scanOnStartup),
             scanDirectories = lObj.optJSONArray("scanDirectories")?.let { arr ->
                 (0 until arr.length())
-                    .map { arr.getString(it) }
-                    .map { if (it.equals("Downloads", ignoreCase = true)) "Download" else it }
+                    .map { arr.getString(it).trim() }
+                    .filter { it.isNotEmpty() }
+                    .map { dir ->
+                        when {
+                            dir.equals("Downloads", ignoreCase = true) ||
+                                dir.equals("Download", ignoreCase = true) ||
+                                dir.equals("Books", ignoreCase = true) -> "Download/MOReader"
+                            else -> dir
+                        }
+                    }
                     .distinct()
             } ?: defL.scanDirectories,
             showProgress = lObj.optBoolean("showProgress", defL.showProgress),
             showReaderProgress = lObj.optBoolean("showReaderProgress", defL.showReaderProgress),
+            showReaderPercent = lObj.optBoolean("showReaderPercent", defL.showReaderPercent),
+            showReaderTotalPages = lObj.optBoolean("showReaderTotalPages", defL.showReaderTotalPages),
+            showReaderChapterPages = lObj.optBoolean("showReaderChapterPages", defL.showReaderChapterPages),
             viewMode = runCatching { LibraryViewMode.valueOf(lObj.optString("viewMode")) }.getOrDefault(defL.viewMode),
             gridColumns = lObj.optInt("gridColumns", defL.gridColumns).coerceIn(2, 5),
             defaultSort = runCatching { LibrarySortBy.valueOf(lObj.optString("defaultSort")) }.getOrDefault(defL.defaultSort),

@@ -42,11 +42,11 @@ class CoreModelsTest {
     }
 
     @Test
-    fun `LibrarySettings defaults use Download and Books directories and DATE_ADDED sort`() {
+    fun `LibrarySettings defaults use Download MOReader directory, 3 grid columns and DATE_ADDED sort`() {
         val lib = LibrarySettings()
-        assertEquals(listOf("Download", "Books"), lib.scanDirectories)
+        assertEquals(listOf("Download/MOReader"), lib.scanDirectories)
         assertEquals(LibrarySortBy.DATE_ADDED, lib.defaultSort)
-        assertEquals(2, lib.gridColumns)
+        assertEquals(3, lib.gridColumns)
         assertEquals(LibraryViewMode.GRID, lib.viewMode)
     }
 }

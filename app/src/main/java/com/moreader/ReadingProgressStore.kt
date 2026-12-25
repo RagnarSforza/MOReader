@@ -47,6 +47,112 @@ fun calculateBookProgressPercent(
     return raw.coerceIn(1, 99)
 }
 
+data class BookPageSummary(
+    val currentBookPage: Int,
+    val totalBookPages: Int,
+    val chapterIndex: Int,
+    val chapterCount: Int,
+    val currentChapterPage: Int,
+    val totalChapterPages: Int,
+    val progressPercent: Int
+)
+
+private val htmlTagRegex = Regex("<[^>]+>")
+
+fun estimateBookPageSummary(
+    document: BookDocument,
+    chapterIndex: Int,
+    pageIndex: Int,
+    totalPagesInChapter: Int,
+    measuredChapterPages: Map<Int, Int> = emptyMap(),
+    charsPerPageHint: Double = 1200.0
+): BookPageSummary {
+    val chapters = document.chapters
+    if (chapters.isEmpty()) {
+        return BookPageSummary(
+            currentBookPage = 1,
+            totalBookPages = 1,
+            chapterIndex = 0,
+            chapterCount = 0,
+            currentChapterPage = 1,
+            totalChapterPages = 1,
+            progressPercent = 0
+        )
+    }
+
+    val safeChapter = chapterIndex.coerceIn(0, chapters.lastIndex)
+    val safeTotalChapterPages = totalPagesInChapter.coerceAtLeast(1)
+    val safePage = pageIndex.coerceIn(0, safeTotalChapterPages - 1)
+    val textLengths = chapters.map { ch ->
+        ch.htmlBody.replace(htmlTagRegex, " ").trim().length
+    }
+
+    val currentTextLen = textLengths[safeChapter]
+    val charsPerPage = when {
+        currentTextLen >= 200 -> (currentTextLen.toDouble() / safeTotalChapterPages.toDouble()).coerceIn(150.0, 5000.0)
+        else -> {
+            val fromMeasured = measuredChapterPages.entries
+                .firstOrNull { [idx, pages] -> idx in textLengths.indices && textLengths[idx] >= 200 && pages > 0 }
+                ?.let { [idx, pages] -> (textLengths[idx].toDouble() / pages.toDouble()).coerceIn(150.0, 5000.0) }
+            fromMeasured ?: charsPerPageHint.coerceAtLeast(150.0)
+        }
+    }
+
+    val perChapterPages = IntArray(chapters.size) { idx ->
+        when {
+            idx == safeChapter -> safeTotalChapterPages
+            measuredChapterPages[idx] != null -> measuredChapterPages.getValue(idx).coerceAtLeast(1)
+            textLengths[idx] <= 0 -> 1
+            else -> (textLengths[idx].toDouble() / charsPerPage).roundToInt().coerceAtLeast(1)
+        }
+    }
+
+    val totalBookPages = perChapterPages.sum().coerceAtLeast(1)
+    val pagesBefore = (0 until safeChapter).sumOf { perChapterPages[it] }
+    val currentBookPage = (pagesBefore + safePage + 1).coerceIn(1, totalBookPages)
+    val percent = calculateBookProgressPercent(document, safeChapter, safePage, safeTotalChapterPages)
+
+    return BookPageSummary(
+        currentBookPage = currentBookPage,
+        totalBookPages = totalBookPages,
+        chapterIndex = safeChapter,
+        chapterCount = chapters.size,
+        currentChapterPage = safePage + 1,
+        totalChapterPages = safeTotalChapterPages,
+        progressPercent = percent
+    )
+}
+
+fun formatReaderProgressLeft(
+    summary: BookPageSummary,
+    showTotalPages: Boolean,
+    showChapterPages: Boolean
+): String {
+    val totalText = if (showTotalPages) "${summary.currentBookPage} / ${summary.totalBookPages}" else null
+    val chapterText = if (showChapterPages) {
+        if (summary.chapterCount > 1) {
+            "${summary.chapterIndex + 1}/${summary.chapterCount} · ${summary.currentChapterPage}/${summary.totalChapterPages}"
+        } else {
+            "${summary.currentChapterPage} / ${summary.totalChapterPages}"
+        }
+    } else {
+        null
+    }
+
+    return when {
+        totalText != null && chapterText != null -> {
+            if (summary.chapterCount > 1) {
+                "${summary.currentBookPage}/${summary.totalBookPages} · ${summary.chapterIndex + 1}/${summary.chapterCount} (${summary.currentChapterPage}/${summary.totalChapterPages})"
+            } else {
+                totalText
+            }
+        }
+        totalText != null -> totalText
+        chapterText != null -> chapterText
+        else -> ""
+    }
+}
+
 class ReadingProgressStore(context: Context) {
 
     private val file = File(context.filesDir, "reading_progress.json")

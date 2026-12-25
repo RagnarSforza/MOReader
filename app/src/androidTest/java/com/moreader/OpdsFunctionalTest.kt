@@ -516,4 +516,145 @@ class OpdsFunctionalTest {
             externalFile.delete()
         }
     }
+
+    @Test
+    fun infiniteScrollAppendsNextPageUpdatesCacheAndDoesNotPolluteBreadcrumbs() {
+        val page1Url = "https://fake.opds/$testPrefix/paged_1"
+        val page2Url = "https://fake.opds/$testPrefix/paged_2"
+        val subFolderUrl = "https://fake.opds/$testPrefix/sub"
+
+        val fetchCounts = java.util.concurrent.ConcurrentHashMap<String, Int>()
+        val page1 = OpdsFeed(
+            title = "All Books",
+            url = page1Url,
+            entries = listOf(
+                OpdsEntry(
+                    id = "$testPrefix:p1_folder",
+                    title = "Sub Folder",
+                    authors = emptyList(),
+                    summary = null,
+                    navHref = subFolderUrl,
+                    acquisitionLinks = emptyList()
+                ),
+                OpdsEntry(
+                    id = "$testPrefix:p1_b1",
+                    title = "Page One Book",
+                    authors = listOf("Author One"),
+                    summary = null,
+                    navHref = null,
+                    acquisitionLinks = listOf(OpdsLink("https://fake.opds/p1.fb2", "http://opds-spec.org/acquisition", "application/fb2+xml"))
+                )
+            ),
+            nextPageUrl = page2Url
+        )
+        val page2 = OpdsFeed(
+            title = "All Books",
+            url = page2Url,
+            entries = listOf(
+                OpdsEntry(
+                    id = "$testPrefix:p2_b1",
+                    title = "Page Two Book",
+                    authors = listOf("Author Two"),
+                    summary = null,
+                    navHref = null,
+                    acquisitionLinks = listOf(OpdsLink("https://fake.opds/p2.fb2", "http://opds-spec.org/acquisition", "application/fb2+xml"))
+                )
+            ),
+            nextPageUrl = null
+        )
+        val subFeed = OpdsFeed(
+            title = "Sub Folder",
+            url = subFolderUrl,
+            entries = listOf(
+                OpdsEntry(
+                    id = "$testPrefix:sub_b",
+                    title = "Nested Book",
+                    authors = emptyList(),
+                    summary = null,
+                    navHref = null,
+                    acquisitionLinks = listOf(OpdsLink("https://fake.opds/sub.fb2", "http://opds-spec.org/acquisition", "application/fb2+xml"))
+                )
+            )
+        )
+
+        var failPage2Once = true
+        val pagedPlugin = object : ReaderPlugin, CatalogPlugin, NavigablePlugin {
+            override val id = "plugin.catalog.paged"
+            override val name = "Paged OPDS"
+            override val version = "1.0"
+            override val routeId = "opds"
+            override val menuTitleKey = "menu_opds"
+            override fun onLoad(context: PluginContext) = context.registerCatalog(this)
+            override suspend fun fetchFeed(url: String): OpdsFeed {
+                fetchCounts[url] = (fetchCounts[url] ?: 0) + 1
+                if (url == page2Url && failPage2Once) {
+                    failPage2Once = false
+                    throw ReaderException(ReaderErrorCode.HTTP_ERROR, listOf("503"))
+                }
+                return when (url) {
+                    page1Url -> page1
+                    page2Url -> page2
+                    subFolderUrl -> subFeed
+                    else -> throw ReaderException(ReaderErrorCode.HTTP_ERROR, listOf("404"))
+                }
+            }
+            override suspend fun downloadBook(url: String): ByteArray = ByteArray(0)
+        }
+        val host = PluginHost().apply {
+            loadPlugin(Fb2Plugin())
+            loadPlugin(pagedPlugin)
+        }
+        val settings = AppSettings(
+            library = LibrarySettings(
+                scanDirectories = emptyList(),
+                opdsCatalogs = listOf(OpdsCatalog("cat_paged", "Paged Catalog", page1Url))
+            )
+        )
+        val stateStore = PluginStateStore()
+        val res = composeRule.activity
+
+        composeRule.setContent {
+            OpdsScreen(
+                PluginScreenContext(
+                    host = host,
+                    plugin = pagedPlugin,
+                    registry = PluginScreenRegistry(),
+                    settings = settings,
+                    tokens = darkTokens,
+                    stateStore = stateStore,
+                    currentRoute = AppRoute.Plugin("opds"),
+                    onSettingsChange = {},
+                    onNavigate = {},
+                    onBackToShelf = {},
+                    onOpenBook = {},
+                    onBookFileAdded = { _, _, _ -> },
+                    onBookFileRemoved = {}
+                )
+            )
+        }
+
+        // Open catalog -> page 1 loads, auto-load of page 2 hits transient 503 -> Retry footer appears without losing page 1
+        composeRule.onNodeWithText("Paged Catalog").performClick()
+        waitForText("Page One Book")
+        waitForText(res.getString(R.string.action_retry))
+        composeRule.onNodeWithText("Page One Book").assertIsDisplayed()
+
+        // Tap Retry -> page 2 appends in place, no "Next page" breadcrumb created
+        composeRule.onNodeWithText(res.getString(R.string.action_retry)).performClick()
+        waitForText("Page Two Book")
+        composeRule.onNodeWithText("Page One Book").assertIsDisplayed()
+        composeRule.onNodeWithText("Page Two Book").assertIsDisplayed()
+        assertEquals(0, composeRule.onAllNodesWithText(res.getString(R.string.opds_next_page)).fetchSemanticsNodes().size)
+
+        // Navigate into Sub Folder and return via breadcrumb -> cache serves merged page1+page2 without refetching!
+        val page1FetchesBefore = fetchCounts[page1Url] ?: 0
+        val page2FetchesBefore = fetchCounts[page2Url] ?: 0
+        composeRule.onNodeWithText("Sub Folder").performClick()
+        waitForText("Nested Book")
+        composeRule.onNodeWithText("Paged Catalog").performClick()
+        waitForText("Page Two Book")
+        composeRule.onNodeWithText("Page One Book").assertIsDisplayed()
+        assertEquals(page1FetchesBefore, fetchCounts[page1Url] ?: 0)
+        assertEquals(page2FetchesBefore, fetchCounts[page2Url] ?: 0)
+    }
 }

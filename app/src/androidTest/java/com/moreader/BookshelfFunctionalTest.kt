@@ -161,10 +161,10 @@ class BookshelfFunctionalTest {
             )
         }
 
-        // Open Author filter dropdown and select Author Beta from the popup menu
+        // Open Author filter dropdown and select Beta Author (surname-first) from the popup menu
         val authorLabel = res.getString(R.string.shelf_filter_author)
         composeRule.onNodeWithText("$authorLabel ▾").performClick()
-        composeRule.onNode(hasText("Author Beta") and hasAnyAncestor(isPopup())).performClick()
+        composeRule.onNode(hasText("Beta Author") and hasAnyAncestor(isPopup())).performClick()
 
         composeRule.onNodeWithText("Standalone Mystery").assertIsDisplayed()
         assertEquals(0, composeRule.onAllNodesWithText("Chronicles Part 1").fetchSemanticsNodes().size)
@@ -456,5 +456,54 @@ class BookshelfFunctionalTest {
 
         readItem.performClick()
         assertTrue(openedActiveBook)
+    }
+
+    @Test
+    fun authorFilterDeduplicatesMiddleNamesAndTyposAndMatchesAllVariants() {
+        val res = composeRule.activity
+        val host = PluginHost()
+        val registry = PluginScreenRegistry()
+        val booksWithAuthorDuplicates = listOf(
+            LibraryBook("u1", "/u1.epub", "u1.epub", "Earthsea 1", listOf("Ursula Le Guin"), addedAt = 1L),
+            LibraryBook("u2", "/u2.epub", "u2.epub", "Earthsea 2", listOf("Ursula Kroeber Le Guin"), addedAt = 2L),
+            LibraryBook("u3", "/u3.epub", "u3.epub", "Earthsea 3", listOf("Ursula Kroeber Le Giun"), addedAt = 3L),
+            LibraryBook("r1", "/r1.epub", "r1.epub", "Amber 1", listOf("Roger Joseph Zelazny"), addedAt = 4L),
+            LibraryBook("r2", "/r2.epub", "r2.epub", "Amber 2", listOf("Roger Zelazny"), addedAt = 5L)
+        )
+
+        composeRule.setContent {
+            BookshelfScreen(
+                books = booksWithAuthorDuplicates,
+                viewMode = LibraryViewMode.LIST,
+                gridColumns = 2,
+                defaultSort = LibrarySortBy.DATE_ADDED,
+                notifications = NotificationSettings(),
+                isSyncing = false,
+                statusMessage = null,
+                tokens = darkTokens,
+                host = host,
+                registry = registry,
+                currentRoute = AppRoute.Bookshelf,
+                onBookClick = {},
+                onSyncClick = {},
+                onDismissStatus = {},
+                onNavigate = {}
+            )
+        }
+
+        // Open Author filter dropdown -> only canonical surname-first names appear in popup
+        composeRule.onNodeWithText(res.getString(R.string.shelf_filter_author), substring = true).performClick()
+        val inPopup = hasAnyAncestor(isPopup())
+        composeRule.onNode(hasText("Le Guin Ursula") and inPopup).assertIsDisplayed()
+        composeRule.onNode(hasText("Zelazny Roger") and inPopup).assertIsDisplayed()
+        assertEquals(0, composeRule.onAllNodes(hasText("Ursula Kroeber Le Giun") and inPopup).fetchSemanticsNodes().size)
+        assertEquals(0, composeRule.onAllNodes(hasText("Roger Joseph Zelazny") and inPopup).fetchSemanticsNodes().size)
+
+        // Selecting Le Guin Ursula matches all 3 books (including middle-name and typo variants) and hides Roger's
+        composeRule.onNode(hasText("Le Guin Ursula") and inPopup).performClick()
+        composeRule.onNodeWithText("Earthsea 1").assertIsDisplayed()
+        composeRule.onNodeWithText("Earthsea 2").assertIsDisplayed()
+        composeRule.onNodeWithText("Earthsea 3").assertIsDisplayed()
+        assertEquals(0, composeRule.onAllNodesWithText("Amber 1").fetchSemanticsNodes().size)
     }
 }

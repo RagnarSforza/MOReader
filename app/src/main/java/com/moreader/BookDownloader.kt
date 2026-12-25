@@ -105,12 +105,9 @@ object BookDownloader {
             )
         }
 
-        val wantsDownloads = scanDirectories.any {
-            it.equals(Environment.DIRECTORY_DOWNLOADS, ignoreCase = true) ||
-                it.equals("Downloads", ignoreCase = true)
-        }
-        if (wantsDownloads) {
-            val savedMedia = trySaveToMediaStoreDownloads(context, fileName, mimeType, bytes)
+        val mediaStoreSubfolder = resolveMediaStoreDownloadsSubfolder(scanDirectories)
+        if (mediaStoreSubfolder != null) {
+            val savedMedia = trySaveToMediaStoreDownloads(context, fileName, mimeType, bytes, mediaStoreSubfolder)
             if (savedMedia != null) {
                 return@withContext SavedBookResult(
                     fileName = savedMedia.first,
@@ -205,11 +202,31 @@ object BookDownloader {
         return null
     }
 
+    private fun resolveMediaStoreDownloadsSubfolder(scanDirectories: List<String>): String? {
+        for (raw in scanDirectories) {
+            val trimmed = raw.trim().trimEnd('/')
+            if (trimmed.equals(Environment.DIRECTORY_DOWNLOADS, ignoreCase = true) ||
+                trimmed.equals("Downloads", ignoreCase = true)
+            ) {
+                return MEDIASTORE_SUBFOLDER
+            }
+            val lower = trimmed.lowercase()
+            if (lower.startsWith("download/")) {
+                return trimmed.substring("download/".length).trim('/').ifBlank { MEDIASTORE_SUBFOLDER }
+            }
+            if (lower.startsWith("downloads/")) {
+                return trimmed.substring("downloads/".length).trim('/').ifBlank { MEDIASTORE_SUBFOLDER }
+            }
+        }
+        return null
+    }
+
     private fun trySaveToMediaStoreDownloads(
         context: Context,
         fileName: String,
         mimeType: String,
-        bytes: ByteArray
+        bytes: ByteArray,
+        subfolder: String = MEDIASTORE_SUBFOLDER
     ): Pair<String, String>? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
         val resolver = context.contentResolver
@@ -219,7 +236,7 @@ object BookDownloader {
                 put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
                 put(
                     MediaStore.MediaColumns.RELATIVE_PATH,
-                    "${Environment.DIRECTORY_DOWNLOADS}/$MEDIASTORE_SUBFOLDER"
+                    "${Environment.DIRECTORY_DOWNLOADS}/$subfolder"
                 )
                 put(MediaStore.MediaColumns.IS_PENDING, 1)
             }

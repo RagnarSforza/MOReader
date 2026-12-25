@@ -1,5 +1,6 @@
 package com.moreader.plugin.reviews
 
+import com.moreader.core.AuthorCanonicalizer
 import com.moreader.core.CoreEvent
 import com.moreader.core.MatchedReviews
 import com.moreader.core.NavigablePlugin
@@ -256,24 +257,13 @@ object ReviewMatcher {
             .toSet()
 
     /**
-     * Проверяет совпадение имени автора с любым из авторов запроса независимо от порядка слов
-     * («Евгений Понарошку» == «Понарошку Евгений») и буквы ё/е.
+     * Проверяет совпадение имени автора с любым из авторов запроса независимо от порядка слов,
+     * отчества/middle name, опечаток (Дамерау-Левенштейн == 1) и буквы ё/е.
      */
     fun authorsMatch(reviewAuthor: String, queryAuthors: List<String>): Boolean {
-        val revNorm = normalize(reviewAuthor)
-        if (revNorm.isEmpty()) return false
-        val revTokens = authorTokens(reviewAuthor)
-
+        if (reviewAuthor.isBlank()) return false
         return queryAuthors.any { candidate ->
-            val candNorm = normalize(candidate)
-            if (candNorm.isEmpty()) return@any false
-            if (revNorm == candNorm) return@any true
-            val candTokens = authorTokens(candidate)
-            if (revTokens.isEmpty() || candTokens.isEmpty()) return@any false
-            // Если у обеих сторон >= 2 токенов (Имя + Фамилия), все токены меньшего набора должны входить в больший
-            val smaller = if (revTokens.size <= candTokens.size) revTokens else candTokens
-            val larger = if (revTokens.size <= candTokens.size) candTokens else revTokens
-            smaller.all { it in larger }
+            AuthorCanonicalizer.areSameAuthor(reviewAuthor, candidate)
         }
     }
 

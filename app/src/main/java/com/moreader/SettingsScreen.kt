@@ -657,6 +657,36 @@ private fun LibrarySectionContent(
 
         GroupDivider(fg)
 
+        ToggleRow(
+            title = stringResource(R.string.settings_reader_progress_percent),
+            checked = settings.library.showReaderPercent,
+            enabled = settings.library.canShowReaderProgress,
+            fg = fg,
+            accent = accent
+        ) { onSettingsChange(settings.copy(library = settings.library.copy(showReaderPercent = it))) }
+
+        GroupDivider(fg)
+
+        ToggleRow(
+            title = stringResource(R.string.settings_reader_progress_total_pages),
+            checked = settings.library.showReaderTotalPages,
+            enabled = settings.library.canShowReaderProgress,
+            fg = fg,
+            accent = accent
+        ) { onSettingsChange(settings.copy(library = settings.library.copy(showReaderTotalPages = it))) }
+
+        GroupDivider(fg)
+
+        ToggleRow(
+            title = stringResource(R.string.settings_reader_progress_chapter_pages),
+            checked = settings.library.showReaderChapterPages,
+            enabled = settings.library.canShowReaderProgress,
+            fg = fg,
+            accent = accent
+        ) { onSettingsChange(settings.copy(library = settings.library.copy(showReaderChapterPages = it))) }
+
+        GroupDivider(fg)
+
         Text(
             text = stringResource(R.string.settings_default_sort),
             color = fg,

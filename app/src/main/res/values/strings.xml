@@ -219,4 +219,7 @@
     <string name="review_deleted">Review deleted</string>
     <string name="settings_storage_driver">Review storage driver</string>
     <string name="settings_reviews_plugin">Reviews plugin</string>
+    <string name="settings_reader_progress_percent">Show percentage</string>
+    <string name="settings_reader_progress_total_pages">Show total pages</string>
+    <string name="settings_reader_progress_chapter_pages">Show pages per chapter</string>
 </resources>

@@ -77,9 +77,12 @@ class PersistenceAndSyncInstrumentedTest {
             ),
             library = LibrarySettings(
                 scanOnStartup = false,
-                scanDirectories = listOf("Download", "Books", "/custom/folder"),
+                scanDirectories = listOf("Download/MOReader", "/custom/folder"),
                 showProgress = false,
                 showReaderProgress = false,
+                showReaderPercent = false,
+                showReaderTotalPages = false,
+                showReaderChapterPages = true,
                 viewMode = LibraryViewMode.LIST,
                 gridColumns = 5,
                 defaultSort = LibrarySortBy.AUTHOR,
@@ -99,7 +102,7 @@ class PersistenceAndSyncInstrumentedTest {
         val loaded = store.load()
         assertEquals(expected, loaded)
 
-        // Migration: "Downloads" -> "Download" and gridColumns clamping to 2..5
+        // Migration: legacy root "Downloads"/"Download"/"Books" -> "Download/MOReader" and gridColumns clamping to 2..5
         val legacyJson = """
             {
               "library": {
@@ -109,7 +112,7 @@ class PersistenceAndSyncInstrumentedTest {
             }
         """.trimIndent()
         val migrated = store.importJson(legacyJson)
-        assertEquals(listOf("Download", "Books"), migrated.library.scanDirectories)
+        assertEquals(listOf("Download/MOReader"), migrated.library.scanDirectories)
         assertEquals(5, migrated.library.gridColumns)
     }
 
@@ -348,6 +351,30 @@ class PersistenceAndSyncInstrumentedTest {
         assertEquals(0, calculateBookProgressPercent(doc, chapterIndex = 0, pageIndex = 0, totalPagesInChapter = 1))
         assertEquals(55, calculateBookProgressPercent(doc, chapterIndex = 1, pageIndex = 5, totalPagesInChapter = 10))
         assertEquals(100, calculateBookProgressPercent(doc, chapterIndex = 1, pageIndex = 9, totalPagesInChapter = 10))
+
+        val multiDoc = com.moreader.core.BookDocument(
+            title = "Multi",
+            rawAuthors = emptyList(),
+            language = "ru",
+            chapters = listOf(
+                com.moreader.core.BookChapter("c0", "Cover", "<img src=\"cover.jpg\"/>"),
+                com.moreader.core.BookChapter("c1", "Ch 1", "<p>" + "x".repeat(2000) + "</p>"),
+                com.moreader.core.BookChapter("c2", "Ch 2", "<p>" + "y".repeat(4000) + "</p>")
+            )
+        )
+        // Chapter 1 has 2000 chars over 2 pages -> 1000 chars/page -> Ch 2 estimates 4 pages, Cover=1 -> total 7
+        val summary = estimateBookPageSummary(
+            document = multiDoc,
+            chapterIndex = 1,
+            pageIndex = 0,
+            totalPagesInChapter = 2
+        )
+        assertEquals(2, summary.currentBookPage)
+        assertEquals(7, summary.totalBookPages)
+        assertEquals("2 / 7", formatReaderProgressLeft(summary, showTotalPages = true, showChapterPages = false))
+        assertEquals("2/3 · 1/2", formatReaderProgressLeft(summary, showTotalPages = false, showChapterPages = true))
+        assertEquals("2/7 · 2/3 (1/2)", formatReaderProgressLeft(summary, showTotalPages = true, showChapterPages = true))
+        assertEquals("", formatReaderProgressLeft(summary, showTotalPages = false, showChapterPages = false))
     }
 
     @Test

@@ -180,10 +180,9 @@ class LibrarySyncManager(
                 val treeUri = runCatching { dir.toUri() }.getOrNull() ?: continue
                 scanSafTree(treeUri, result)
             } else {
-                if (dir.equals(Environment.DIRECTORY_DOWNLOADS, ignoreCase = true) ||
-                    dir.equals("Downloads", ignoreCase = true)
-                ) {
-                    scanMediaStoreDownloads(result)
+                val downloadsSubfolder = extractDownloadsSubfolder(dir)
+                if (downloadsSubfolder != null) {
+                    scanMediaStoreDownloads(result, downloadsSubfolder)
                 }
                 resolveLocalDirectories(dir).forEach { localDir ->
                     scanLocalDirectory(localDir, result, depth = 0)
@@ -193,12 +192,29 @@ class LibrarySyncManager(
         return result.values.toList()
     }
 
-    private fun scanMediaStoreDownloads(out: MutableMap<String, DiscoveredFile>) {
+    private fun extractDownloadsSubfolder(dirSpec: String): String? {
+        val trimmed = dirSpec.trim().trimEnd('/')
+        val lower = trimmed.lowercase()
+        return when {
+            lower == Environment.DIRECTORY_DOWNLOADS.lowercase() || lower == "downloads" -> ""
+            lower.startsWith("download/") -> trimmed.substring("download/".length).trim('/')
+            lower.startsWith("downloads/") -> trimmed.substring("downloads/".length).trim('/')
+            else -> null
+        }
+    }
+
+    private fun scanMediaStoreDownloads(out: MutableMap<String, DiscoveredFile>, subfolder: String) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
         val projection = arrayOf(
             MediaStore.MediaColumns._ID,
-            MediaStore.MediaColumns.DISPLAY_NAME
+            MediaStore.MediaColumns.DISPLAY_NAME,
+            MediaStore.MediaColumns.RELATIVE_PATH
         )
+        val requiredPrefix = if (subfolder.isBlank()) {
+            null
+        } else {
+            "${Environment.DIRECTORY_DOWNLOADS}/$subfolder/".lowercase()
+        }
         runCatching {
             context.contentResolver.query(
                 MediaStore.Downloads.EXTERNAL_CONTENT_URI,
@@ -209,10 +225,16 @@ class LibrarySyncManager(
             )?.use { cursor ->
                 val idCol = cursor.getColumnIndex(MediaStore.MediaColumns._ID)
                 val nameCol = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+                val relPathCol = cursor.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
                 if (idCol < 0 || nameCol < 0) return@use
                 while (cursor.moveToNext()) {
                     val id = cursor.getLong(idCol)
                     val name = cursor.getString(nameCol) ?: continue
+                    if (requiredPrefix != null && relPathCol >= 0) {
+                        val relPath = cursor.getString(relPathCol).orEmpty().lowercase()
+                        val normalizedRel = if (relPath.endsWith("/")) relPath else "$relPath/"
+                        if (!normalizedRel.startsWith(requiredPrefix)) continue
+                    }
                     if (host.getParserForFile(name) != null) {
                         val contentUri = ContentUris.withAppendedId(
                             MediaStore.Downloads.EXTERNAL_CONTENT_URI,
@@ -229,9 +251,9 @@ class LibrarySyncManager(
 
     private fun resolveLocalDirectories(dirSpec: String): List<File> {
         val candidates = mutableListOf<File>()
+        val downloadsSubfolder = extractDownloadsSubfolder(dirSpec)
         when {
-            dirSpec.equals(Environment.DIRECTORY_DOWNLOADS, ignoreCase = true) ||
-                dirSpec.equals("Downloads", ignoreCase = true) -> {
+            downloadsSubfolder != null -> {
                 runCatching {
                     context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
                 }.getOrNull()?.let { candidates.add(it) }

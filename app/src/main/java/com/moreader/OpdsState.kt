@@ -26,6 +26,8 @@ data class OpdsUiState(
     val currentFeed: OpdsFeed? = null,
     val openedBook: Pair<String, OpdsEntry>? = null, // открытая подробная карточка книги
     val isLoading: Boolean = false,
+    val isLoadingMore: Boolean = false,
+    val loadMoreError: String? = null,
     val downloadingEntryId: String? = null,
     val isSelectionMode: Boolean = false,
     val selectedEntryIds: Set<String> = emptySet(),

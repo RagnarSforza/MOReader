@@ -24,11 +24,14 @@ data class OpdsCatalog(
 
 data class LibrarySettings(
     val scanOnStartup: Boolean = true,
-    val scanDirectories: List<String> = listOf("Download", "Books"),
+    val scanDirectories: List<String> = listOf("Download/MOReader"),
     val showProgress: Boolean = true,
     val showReaderProgress: Boolean = true,
+    val showReaderPercent: Boolean = true,
+    val showReaderTotalPages: Boolean = true,
+    val showReaderChapterPages: Boolean = true,
     val viewMode: LibraryViewMode = LibraryViewMode.GRID,
-    val gridColumns: Int = 2,
+    val gridColumns: Int = 3,
     val defaultSort: LibrarySortBy = LibrarySortBy.DATE_ADDED,
     val opdsCatalogs: List<OpdsCatalog> = emptyList()
 ) {

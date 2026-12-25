@@ -220,4 +220,7 @@
     <string name="review_deleted">Отзыв удалён</string>
     <string name="settings_storage_driver">Хранилище отзывов</string>
     <string name="settings_reviews_plugin">Плагин отзывов</string>
+    <string name="settings_reader_progress_percent">Показывать процент</string>
+    <string name="settings_reader_progress_total_pages">Показывать общее кол-во страниц</string>
+    <string name="settings_reader_progress_chapter_pages">Показывать страницы по главам</string>
 </resources>

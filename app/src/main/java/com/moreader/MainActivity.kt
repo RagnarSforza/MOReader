@@ -32,8 +32,9 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
@@ -610,7 +611,8 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier
                         .fillMaxSize()
                         .background(Color(tokens.background))
-                        .systemBarsPadding()
+                        .then(if (shouldShowStatusBar) Modifier.statusBarsPadding() else Modifier)
+                        .then(if (settings.appearance.showActionBar) Modifier.navigationBarsPadding() else Modifier)
                         .pointerInput(settings.appearance.showActionBar, isReading) {
                             if (settings.appearance.showActionBar || isReading) return@pointerInput
                             awaitEachGesture {
@@ -649,6 +651,12 @@ class MainActivity : ComponentActivity() {
                             }
                             var livePercent by remember(active.bookId) {
                                 mutableIntStateOf(savedPosition?.progressPercent ?: 0)
+                            }
+                            var measuredChapterPages by remember(active.bookId, tokens.readerCss) {
+                                mutableStateOf(
+                                    savedPosition?.let { mapOf(it.chapterIndex to it.totalPagesInChapter) }
+                                        ?: emptyMap()
+                                )
                             }
 
                             val readerCssParams = remember(tokens.readerCss) {
@@ -706,6 +714,9 @@ class MainActivity : ComponentActivity() {
                                                         livePage = page
                                                         liveTotalPages = totalPages
                                                         livePercent = percent
+                                                        if (measuredChapterPages[chapter] != totalPages) {
+                                                            measuredChapterPages = measuredChapterPages + (chapter to totalPages)
+                                                        }
                                                         scope.launch(Dispatchers.IO) {
                                                             progressStore.recordPosition(
                                                                 bookId = active.bookId,
@@ -795,15 +806,28 @@ class MainActivity : ComponentActivity() {
                                     }
 
                                 if (settings.library.canShowReaderProgress) {
-                                    val chapterCount = active.document.chapters.size
-                                    val safeTotal = liveTotalPages.coerceAtLeast(1)
-                                    val safePage = livePage.coerceIn(0, safeTotal - 1) + 1
-                                    val pageCounterText = if (chapterCount > 1) {
-                                        "${liveChapter + 1}/$chapterCount · $safePage / $safeTotal"
-                                    } else {
-                                        "$safePage / $safeTotal"
+                                    val summary = remember(
+                                        active.document,
+                                        liveChapter,
+                                        livePage,
+                                        liveTotalPages,
+                                        measuredChapterPages
+                                    ) {
+                                        estimateBookPageSummary(
+                                            document = active.document,
+                                            chapterIndex = liveChapter,
+                                            pageIndex = livePage,
+                                            totalPagesInChapter = liveTotalPages,
+                                            measuredChapterPages = measuredChapterPages
+                                        )
                                     }
                                     val clampedPercent = livePercent.coerceIn(0, 100)
+                                    val leftText = formatReaderProgressLeft(
+                                        summary = summary,
+                                        showTotalPages = settings.library.showReaderTotalPages,
+                                        showChapterPages = settings.library.showReaderChapterPages
+                                    )
+                                    val rightText = if (settings.library.showReaderPercent) "$clampedPercent%" else ""
 
                                     Column(
                                         modifier = Modifier
@@ -822,23 +846,25 @@ class MainActivity : ComponentActivity() {
                                                 .fillMaxWidth()
                                                 .height(2.dp)
                                         )
-                                        Row(
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(horizontal = 12.dp, vertical = 3.dp)
-                                        ) {
-                                            Text(
-                                                text = pageCounterText,
-                                                color = readerTextColor.copy(alpha = 0.65f),
-                                                fontSize = 11.sp
-                                            )
-                                            Text(
-                                                text = "$clampedPercent%",
-                                                color = readerTextColor.copy(alpha = 0.65f),
-                                                fontSize = 11.sp
-                                            )
+                                        if (leftText.isNotEmpty() || rightText.isNotEmpty()) {
+                                            Row(
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 12.dp, vertical = 3.dp)
+                                            ) {
+                                                Text(
+                                                    text = leftText,
+                                                    color = readerTextColor.copy(alpha = 0.65f),
+                                                    fontSize = 11.sp
+                                                )
+                                                Text(
+                                                    text = rightText,
+                                                    color = readerTextColor.copy(alpha = 0.65f),
+                                                    fontSize = 11.sp
+                                                )
+                                            }
                                         }
                                     }
                                 }

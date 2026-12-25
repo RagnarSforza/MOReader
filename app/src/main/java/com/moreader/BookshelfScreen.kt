@@ -59,6 +59,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.rememberCoroutineScope
+import com.moreader.core.AuthorCanonicalizer
 import com.moreader.core.BookDocument
 import com.moreader.core.LibrarySortBy
 import com.moreader.core.LibraryViewMode
@@ -149,21 +150,38 @@ fun BookshelfScreen(
         gridState.scrollToItem(0)
     }
 
-    val availableAuthors = remember(books) {
-        books.flatMap { it.authors }.map { it.trim() }.filter { it.isNotEmpty() }.distinct().sorted()
+    val authorClusters = remember(books) {
+        AuthorCanonicalizer.clusterAuthors(books.flatMap { it.authors })
+    }
+    val availableAuthors = remember(authorClusters) {
+        authorClusters.map { it.displayName }
+    }
+    val selectedAuthorCluster = remember(filterAuthor, authorClusters) {
+        filterAuthor?.let { selected ->
+            authorClusters.firstOrNull { it.displayName == selected }
+        }
     }
     val availableSeries = remember(books) {
-        books.mapNotNull { it.series?.trim()?.ifEmpty { null } }.distinct().sorted()
+        AuthorCanonicalizer.deduplicateLabels(books.mapNotNull { it.series })
     }
     val availableGenres = remember(books) {
-        books.flatMap { it.genres }.map { it.trim() }.filter { it.isNotEmpty() }.distinct().sorted()
+        AuthorCanonicalizer.deduplicateLabels(books.flatMap { it.genres })
     }
 
-    val filteredAndSorted = remember(books, filterAuthor, filterSeries, filterGenre, selectedSort, matchedReviewsByBookId) {
+    val filteredAndSorted = remember(books, filterAuthor, selectedAuthorCluster, filterSeries, filterGenre, selectedSort, matchedReviewsByBookId) {
+        val normFilterSeries = filterSeries?.let { AuthorCanonicalizer.normalizeText(it) }
+        val normFilterGenre = filterGenre?.let { AuthorCanonicalizer.normalizeText(it) }
         val filtered = books.filter { book ->
-            (filterAuthor == null || book.authors.any { it.equals(filterAuthor, ignoreCase = true) }) &&
-                (filterSeries == null || book.series.equals(filterSeries, ignoreCase = true)) &&
-                (filterGenre == null || book.genres.any { it.equals(filterGenre, ignoreCase = true) })
+            val authorOk = when {
+                filterAuthor == null -> true
+                selectedAuthorCluster != null -> selectedAuthorCluster.matchesAny(book.authors)
+                else -> book.authors.any { AuthorCanonicalizer.areSameAuthor(it, filterAuthor!!) }
+            }
+            val seriesOk = normFilterSeries == null ||
+                book.series?.let { AuthorCanonicalizer.normalizeText(it) == normFilterSeries } == true
+            val genreOk = normFilterGenre == null ||
+                book.genres.any { AuthorCanonicalizer.normalizeText(it) == normFilterGenre }
+            authorOk && seriesOk && genreOk
         }
 
         when (selectedSort) {
@@ -193,7 +211,9 @@ fun BookshelfScreen(
             }
             LibrarySortBy.TITLE -> filtered.sortedBy { it.title.lowercase() }
             LibrarySortBy.AUTHOR -> filtered.sortedWith(
-                compareBy<LibraryBook> { it.authors.firstOrNull()?.lowercase() ?: "\uFFFF" }
+                compareBy<LibraryBook> { book ->
+                    book.authors.firstOrNull()?.let { AuthorCanonicalizer.formatSurnameFirst(it).lowercase() } ?: "\uFFFF"
+                }
                     .thenBy { it.series?.lowercase() ?: "\uFFFF" }
                     .thenBy { parseSeriesNumber(it.seriesIndex) }
                     .thenBy { it.title.lowercase() }
@@ -896,7 +916,7 @@ private fun BookCard(
             overflow = TextOverflow.Ellipsis
         )
 
-        val author = item.authors.joinToString(", ")
+        val author = AuthorCanonicalizer.formatAuthorsSurnameFirst(item.authors)
         if (author.isNotBlank()) {
             Text(
                 text = author,
@@ -1047,7 +1067,7 @@ private fun BookListRow(
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis
             )
-            val author = item.authors.joinToString(", ")
+            val author = AuthorCanonicalizer.formatAuthorsSurnameFirst(item.authors)
             if (author.isNotBlank()) {
                 Text(
                     text = author,
@@ -1255,7 +1275,7 @@ private fun BookDetailsDialog(
                 if (book.authors.isNotEmpty()) {
                     BookMetaRow(
                         label = stringResource(R.string.opds_book_authors),
-                        value = book.authors.joinToString(", "),
+                        value = AuthorCanonicalizer.formatAuthorsSurnameFirst(book.authors),
                         labelColor = textSecondary,
                         valueColor = textPrimary
                     )

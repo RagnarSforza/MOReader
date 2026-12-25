@@ -220,4 +220,7 @@
     <string name="review_deleted">Відгук видалено</string>
     <string name="settings_storage_driver">Сховище відгуків</string>
     <string name="settings_reviews_plugin">Плагін відгуків</string>
+    <string name="settings_reader_progress_percent">Показувати відсоток</string>
+    <string name="settings_reader_progress_total_pages">Показувати загальну к-ть сторінок</string>
+    <string name="settings_reader_progress_chapter_pages">Показувати сторінки по розділах</string>
 </resources>

@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
@@ -125,6 +126,7 @@ fun OpdsScreen(ctx: PluginScreenContext) {
     val scope = rememberCoroutineScope()
     var activeRequestToken by remember { mutableIntStateOf(0) }
     var activeFetchJob by remember { mutableStateOf<Job?>(null) }
+    var activeLoadMoreJob by remember { mutableStateOf<Job?>(null) }
 
     var showCatalogDialog by remember { mutableStateOf(false) }
     var editingCatalogId by remember { mutableStateOf<String?>(null) }
@@ -225,6 +227,7 @@ fun OpdsScreen(ctx: PluginScreenContext) {
         val cached = if (useCache) state.feedCache[targetUrl] else null
         if (cached != null) {
             activeFetchJob?.cancel()
+            activeLoadMoreJob?.cancel()
             activeRequestToken++
             state = state.copy(
                 catalogName = catalogName,
@@ -232,6 +235,8 @@ fun OpdsScreen(ctx: PluginScreenContext) {
                 currentFeed = cached,
                 openedBook = null,
                 isLoading = false,
+                isLoadingMore = false,
+                loadMoreError = null,
                 error = null,
                 isSelectionMode = false,
                 selectedEntryIds = emptySet()
@@ -246,18 +251,23 @@ fun OpdsScreen(ctx: PluginScreenContext) {
                 navStack = newStack,
                 openedBook = null,
                 isLoading = false,
+                isLoadingMore = false,
+                loadMoreError = null,
                 error = context.getString(R.string.opds_no_plugin)
             )
             return
         }
 
         activeFetchJob?.cancel()
+        activeLoadMoreJob?.cancel()
         val token = ++activeRequestToken
         state = state.copy(
             catalogName = catalogName,
             navStack = newStack,
             openedBook = null,
             isLoading = true,
+            isLoadingMore = false,
+            loadMoreError = null,
             error = null,
             isSelectionMode = false,
             selectedEntryIds = emptySet()
@@ -284,12 +294,62 @@ fun OpdsScreen(ctx: PluginScreenContext) {
                     currentFeed = feed,
                     feedCache = state.feedCache + (targetUrl to feed),
                     isLoading = false,
+                    isLoadingMore = false,
+                    loadMoreError = null,
                     error = null
                 )
             }.onFailure { err ->
                 state = state.copy(
                     isLoading = false,
+                    isLoadingMore = false,
                     error = ErrorLocalizer.format(context, err)
+                )
+            }
+        }
+    }
+
+    @SuppressLint("LocalContextGetResourceValueCall")
+    fun loadNextPage() {
+        val plugin = catalogPlugin ?: return
+        val currentFeed = state.currentFeed ?: return
+        val currentUrl = state.currentUrl ?: return
+        val nextUrl = currentFeed.nextPageUrl ?: return
+        if (state.isLoading || state.isLoadingMore) return
+
+        val token = activeRequestToken
+        state = state.copy(isLoadingMore = true, loadMoreError = null)
+        activeLoadMoreJob?.cancel()
+        activeLoadMoreJob = scope.launch {
+            val result = try {
+                Result.success(withContext(Dispatchers.IO) { plugin.fetchFeed(nextUrl) })
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                Log.e("OpdsScreen", "loadNextPage failed for $nextUrl", e)
+                Result.failure(e)
+            }
+            if (token != activeRequestToken) return@launch
+            result.onSuccess { nextFeed ->
+                val latestFeed = state.currentFeed ?: currentFeed
+                val existingKeys = latestFeed.entries.mapIndexed { idx, e -> opdsEntryKey(e, idx) }.toHashSet()
+                val appended = nextFeed.entries.filterIndexed { idx, e ->
+                    existingKeys.add(opdsEntryKey(e, latestFeed.entries.size + idx))
+                }
+                val newNextUrl = nextFeed.nextPageUrl?.takeIf { it != nextUrl && it != currentUrl }
+                val mergedFeed = latestFeed.copy(
+                    entries = latestFeed.entries + appended,
+                    nextPageUrl = newNextUrl
+                )
+                state = state.copy(
+                    currentFeed = mergedFeed,
+                    feedCache = state.feedCache + (currentUrl to mergedFeed),
+                    isLoadingMore = false,
+                    loadMoreError = null
+                )
+            }.onFailure { err ->
+                state = state.copy(
+                    isLoadingMore = false,
+                    loadMoreError = ErrorLocalizer.format(context, err)
                 )
             }
         }
@@ -302,6 +362,8 @@ fun OpdsScreen(ctx: PluginScreenContext) {
             navStack = listOf(rootCrumb),
             currentFeed = null,
             openedBook = null,
+            isLoadingMore = false,
+            loadMoreError = null,
             error = null
         )
         fetchIntoStack(catalog.url, listOf(rootCrumb), catalogName = catalog.name, useCache = false)
@@ -655,9 +717,10 @@ fun OpdsScreen(ctx: PluginScreenContext) {
     // Сбрасываем флаги активных корутин при уходе с экрана, сохраняя стек, историю и кэш
     DisposableEffect(Unit) {
         onDispose {
-            if (state.isLoading || state.isBusyDownloading) {
+            if (state.isLoading || state.isLoadingMore || state.isBusyDownloading) {
                 state = state.copy(
                     isLoading = false,
+                    isLoadingMore = false,
                     downloadingEntryId = null,
                     batchProgress = null
                 )
@@ -679,6 +742,7 @@ fun OpdsScreen(ctx: PluginScreenContext) {
             }
             state.isInCatalog -> {
                 activeFetchJob?.cancel()
+                activeLoadMoreJob?.cancel()
                 activeRequestToken++
                 state = state.copy(
                     catalogName = "",
@@ -686,6 +750,8 @@ fun OpdsScreen(ctx: PluginScreenContext) {
                     currentFeed = null,
                     openedBook = null,
                     isLoading = false,
+                    isLoadingMore = false,
+                    loadMoreError = null,
                     error = null,
                     isSelectionMode = false,
                     selectedEntryIds = emptySet()
@@ -960,6 +1026,7 @@ fun OpdsScreen(ctx: PluginScreenContext) {
                             onDownloadedBookAction = { entry, key ->
                                 downloadedActionTarget = key to entry
                             },
+                            onLoadNextPage = { loadNextPage() },
                             onViewMatchedReviews = { entry, matched ->
                                 val isBookEntry = entry.acquisitionLinks.isNotEmpty()
                                 val [hintSeries, _] = extractSeriesHint(entry)
@@ -1490,6 +1557,7 @@ private fun OpdsFeedList(
     onOpenBookDetail: (String, OpdsEntry) -> Unit,
     onDownloadSingle: (OpdsEntry, String) -> Unit,
     onDownloadedBookAction: (OpdsEntry, String) -> Unit,
+    onLoadNextPage: () -> Unit,
     onViewMatchedReviews: (OpdsEntry, MatchedReviews) -> Unit,
     onToggleFlag: (String) -> Unit,
     onStartSelection: (String) -> Unit
@@ -1498,6 +1566,7 @@ private fun OpdsFeedList(
     val successColor = Color(ctx.tokens.success)
     val errorColor = Color(ctx.tokens.error)
     val untitledLabel = stringResource(R.string.opds_untitled)
+    val listState = remember(state.currentUrl) { LazyListState() }
 
     if (feed.entries.isEmpty()) {
         Box(
@@ -1515,7 +1584,22 @@ private fun OpdsFeedList(
         return
     }
 
+    // Автоматически догружаем следующую страницу при приближении к концу списка
+    LaunchedEffect(listState, feed.entries.size, feed.nextPageUrl, state.isLoadingMore, state.loadMoreError) {
+        if (feed.nextPageUrl == null || state.isLoadingMore || state.loadMoreError != null) return@LaunchedEffect
+        snapshotFlow {
+            val info = listState.layoutInfo
+            val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: -1
+            lastVisible to info.totalItemsCount
+        }.collect { [lastVisible, total] ->
+            if (total > 0 && lastVisible >= total - 4) {
+                onLoadNextPage()
+            }
+        }
+    }
+
     LazyColumn(
+        state = listState,
         contentPadding = PaddingValues(vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
         modifier = Modifier.fillMaxSize()
@@ -1738,26 +1822,46 @@ private fun OpdsFeedList(
             }
         }
 
-        feed.nextPageUrl?.let { nextUrl ->
-            item(key = "next_page_footer") {
-                val nextLabel = stringResource(R.string.opds_next_page)
+        if (state.isLoadingMore) {
+            item(key = "next_page_loading") {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(vertical = 8.dp),
+                        .padding(vertical = 12.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    Text(
-                        text = nextLabel,
+                    CircularProgressIndicator(
                         color = accent,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .border(1.dp, accent.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
-                            .clickable(enabled = !state.isBusyDownloading) { onNavigateFolder(nextUrl, nextLabel) }
-                            .padding(horizontal = 20.dp, vertical = 10.dp)
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(24.dp)
                     )
+                }
+            }
+        } else if (state.loadMoreError != null && feed.nextPageUrl != null) {
+            item(key = "next_page_error") {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 10.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(errorColor.copy(alpha = 0.10f))
+                        .border(1.dp, errorColor.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.opds_status_error, state.loadMoreError),
+                        color = fg,
+                        fontSize = 13.sp
+                    )
+                    TextButton(onClick = onLoadNextPage) {
+                        Text(
+                            text = stringResource(R.string.action_retry),
+                            color = accent,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
                 }
             }
         }
