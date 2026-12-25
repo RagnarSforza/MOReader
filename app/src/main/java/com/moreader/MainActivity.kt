@@ -193,13 +193,24 @@ class MainActivity : ComponentActivity() {
             var isOpeningBook by remember { mutableStateOf(false) }
             var shelfStatus by remember { mutableStateOf<String?>(null) }
             var openedBook by remember { mutableStateOf<ShelfBook?>(null) }
+            var readerOverlayVisible by remember { mutableStateOf(false) }
             var navBarTemporarilyRevealed by remember { mutableStateOf(false) }
             var navBarRevealToken by remember { mutableIntStateOf(0) }
             val scope = rememberCoroutineScope()
 
             val isReading = openedBook != null
-            val shouldShowStatusBar = !isReading || settings.appearance.showStatusBar
-            val shouldShowActionBar = settings.appearance.showActionBar || navBarTemporarilyRevealed
+            val reserveStatusBarSpace = !isReading || settings.appearance.showStatusBar
+            val reserveActionBarSpace = settings.appearance.showActionBar
+            val shouldShowStatusBar = reserveStatusBarSpace || readerOverlayVisible
+            val shouldShowActionBar = reserveActionBarSpace || navBarTemporarilyRevealed || (isReading && readerOverlayVisible)
+
+            LaunchedEffect(openedBook?.bookId, openedBook?.fileUri) {
+                readerOverlayVisible = false
+            }
+
+            fun toggleReaderOverlay() {
+                readerOverlayVisible = !readerOverlayVisible
+            }
 
             fun toggleActionBarReveal() {
                 if (settings.appearance.showActionBar) return
@@ -298,6 +309,7 @@ class MainActivity : ComponentActivity() {
             }
 
             val navigateTo: (AppRoute) -> Unit = { route ->
+                readerOverlayVisible = false
                 openedBook = null
                 currentRouteKey = route.toStorageKey()
             }
@@ -372,10 +384,12 @@ class MainActivity : ComponentActivity() {
                             return@launch
                         }
                         val bookId = book.id.ifBlank { document.contentHash() }
-                        val updatedProgress = withContext(Dispatchers.IO) {
-                            progressStore.markActive(bookId, book.fileUri)
+                        val openResult = withContext(Dispatchers.IO) {
+                            progressStore.markActive(bookId, book.fileUri) to
+                                libraryStore.touchAddedAt(bookId, book.fileUri)
                         }
-                        progressByBookId = updatedProgress
+                        progressByBookId = openResult.first
+                        shelf = openResult.second
                         lastActiveBookId = bookId
                         openedBook = ShelfBook(
                             fileName = book.fileName,
@@ -451,6 +465,9 @@ class MainActivity : ComponentActivity() {
 
             BackHandler(enabled = openedBook != null || currentRoute != AppRoute.Bookshelf) {
                 when {
+                    openedBook != null && readerOverlayVisible -> {
+                        readerOverlayVisible = false
+                    }
                     openedBook != null -> {
                         openedBook = null
                         progressByBookId = progressStore.loadAll()
@@ -611,8 +628,8 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier
                         .fillMaxSize()
                         .background(Color(tokens.background))
-                        .then(if (shouldShowStatusBar) Modifier.statusBarsPadding() else Modifier)
-                        .then(if (settings.appearance.showActionBar) Modifier.navigationBarsPadding() else Modifier)
+                        .then(if (reserveStatusBarSpace) Modifier.statusBarsPadding() else Modifier)
+                        .then(if (reserveActionBarSpace) Modifier.navigationBarsPadding() else Modifier)
                         .pointerInput(settings.appearance.showActionBar, isReading) {
                             if (settings.appearance.showActionBar || isReading) return@pointerInput
                             awaitEachGesture {
@@ -672,27 +689,97 @@ class MainActivity : ComponentActivity() {
                                 Color(ReaderCssCodec.parseHexColor(readerCssParams.buttonBgHex) ?: tokens.accent)
                             }
 
+                            val matchedLibraryBook = remember(shelf, active.bookId, active.fileUri) {
+                                shelf.firstOrNull { it.id == active.bookId }
+                                    ?: shelf.firstOrNull { it.fileUri == active.fileUri }
+                            }
+                            val overlayTitle = matchedLibraryBook?.title?.ifBlank { null }
+                                ?: active.document.title.ifBlank { active.fileName }
+                            val overlayAuthors = (matchedLibraryBook?.authors?.takeIf { it.isNotEmpty() }
+                                ?: active.document.rawAuthors).joinToString(", ")
+
                             key(active.bookId, active.fileUri) {
-                                Column(modifier = Modifier.fillMaxSize()) {
-                                    Box(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .fillMaxWidth()
-                                    ) {
-                                        AndroidView(
-                                            factory = { ctx ->
-                                                BookReaderView(ctx).apply {
-                                                    keepScreenOn = settings.appearance.keepScreenOn
-                                                    onBottomCenterTap = { toggleActionBarReveal() }
-                                                    brightnessSwipeEnabled = settings.appearance.brightnessSwipeEnabled
-                                                    onBrightnessDragStart = {
+                                var readerViewRef by remember { mutableStateOf<BookReaderView?>(null) }
+
+                                Box(modifier = Modifier.fillMaxSize()) {
+                                    Column(modifier = Modifier.fillMaxSize()) {
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .fillMaxWidth()
+                                        ) {
+                                            AndroidView(
+                                                factory = { ctx ->
+                                                    BookReaderView(ctx).apply {
+                                                        readerViewRef = this
+                                                        keepScreenOn = settings.appearance.keepScreenOn
+                                                        onBottomCenterTap = { toggleReaderOverlay() }
+                                                        brightnessSwipeEnabled = settings.appearance.brightnessSwipeEnabled
+                                                        onBrightnessDragStart = {
+                                                            val base = customWindowBrightness
+                                                                ?: BrightnessController.resolveCurrentBrightness(window, this@MainActivity)
+                                                            customWindowBrightness = base
+                                                            isDraggingBrightness = true
+                                                            brightnessOverlayValue = base
+                                                        }
+                                                        onBrightnessDelta = { delta ->
+                                                            val base = customWindowBrightness
+                                                                ?: BrightnessController.resolveCurrentBrightness(window, this@MainActivity)
+                                                            val next = BrightnessController.applyDelta(base, delta)
+                                                            customWindowBrightness = next
+                                                            BrightnessController.applyWindowBrightness(window, next)
+                                                            brightnessOverlayValue = next
+                                                        }
+                                                        onBrightnessDragEnd = {
+                                                            isDraggingBrightness = false
+                                                        }
+                                                        onPositionChanged = { chapter, page, totalPages ->
+                                                            val percent = calculateBookProgressPercent(
+                                                                document = active.document,
+                                                                chapterIndex = chapter,
+                                                                pageIndex = page,
+                                                                totalPagesInChapter = totalPages
+                                                            )
+                                                            liveChapter = chapter
+                                                            livePage = page
+                                                            liveTotalPages = totalPages
+                                                            livePercent = percent
+                                                            if (measuredChapterPages[chapter] != totalPages) {
+                                                                measuredChapterPages = measuredChapterPages + (chapter to totalPages)
+                                                            }
+                                                            scope.launch(Dispatchers.IO) {
+                                                                progressStore.recordPosition(
+                                                                    bookId = active.bookId,
+                                                                    fileUri = active.fileUri,
+                                                                    chapterIndex = chapter,
+                                                                    pageIndex = page,
+                                                                    totalPagesInChapter = totalPages,
+                                                                    progressPercent = percent
+                                                                )
+                                                            }
+                                                        }
+                                                        openBook(
+                                                            doc = active.document,
+                                                            tokens = tokens,
+                                                            startChapter = savedPosition?.chapterIndex ?: 0,
+                                                            startPage = savedPosition?.pageIndex ?: 0
+                                                        )
+                                                    }
+                                                },
+                                                update = { view ->
+                                                    readerViewRef = view
+                                                    view.updateTheme(tokens)
+                                                    view.keepScreenOn = settings.appearance.keepScreenOn
+                                                    view.onBottomCenterTap = { toggleReaderOverlay() }
+                                                    view.brightnessSwipeEnabled = settings.appearance.brightnessSwipeEnabled
+                                                    view.onBrightnessDragStart = {
                                                         val base = customWindowBrightness
                                                             ?: BrightnessController.resolveCurrentBrightness(window, this@MainActivity)
                                                         customWindowBrightness = base
                                                         isDraggingBrightness = true
                                                         brightnessOverlayValue = base
                                                     }
-                                                    onBrightnessDelta = { delta ->
+                                                    view.onBrightnessDelta = { delta ->
                                                         val base = customWindowBrightness
                                                             ?: BrightnessController.resolveCurrentBrightness(window, this@MainActivity)
                                                         val next = BrightnessController.applyDelta(base, delta)
@@ -700,175 +787,165 @@ class MainActivity : ComponentActivity() {
                                                         BrightnessController.applyWindowBrightness(window, next)
                                                         brightnessOverlayValue = next
                                                     }
-                                                    onBrightnessDragEnd = {
+                                                    view.onBrightnessDragEnd = {
                                                         isDraggingBrightness = false
                                                     }
-                                                    onPositionChanged = { chapter, page, totalPages ->
-                                                        val percent = calculateBookProgressPercent(
-                                                            document = active.document,
-                                                            chapterIndex = chapter,
-                                                            pageIndex = page,
-                                                            totalPagesInChapter = totalPages
-                                                        )
-                                                        liveChapter = chapter
-                                                        livePage = page
-                                                        liveTotalPages = totalPages
-                                                        livePercent = percent
-                                                        if (measuredChapterPages[chapter] != totalPages) {
-                                                            measuredChapterPages = measuredChapterPages + (chapter to totalPages)
-                                                        }
-                                                        scope.launch(Dispatchers.IO) {
-                                                            progressStore.recordPosition(
-                                                                bookId = active.bookId,
-                                                                fileUri = active.fileUri,
-                                                                chapterIndex = chapter,
-                                                                pageIndex = page,
-                                                                totalPagesInChapter = totalPages,
-                                                                progressPercent = percent
-                                                            )
-                                                        }
-                                                    }
-                                                    openBook(
-                                                        doc = active.document,
-                                                        tokens = tokens,
-                                                        startChapter = savedPosition?.chapterIndex ?: 0,
-                                                        startPage = savedPosition?.pageIndex ?: 0
-                                                    )
-                                                }
-                                            },
-                                            update = { view ->
-                                                view.keepScreenOn = settings.appearance.keepScreenOn
-                                                view.onBottomCenterTap = { toggleActionBarReveal() }
-                                                view.brightnessSwipeEnabled = settings.appearance.brightnessSwipeEnabled
-                                                view.onBrightnessDragStart = {
-                                                    val base = customWindowBrightness
-                                                        ?: BrightnessController.resolveCurrentBrightness(window, this@MainActivity)
-                                                    customWindowBrightness = base
-                                                    isDraggingBrightness = true
-                                                    brightnessOverlayValue = base
-                                                }
-                                                view.onBrightnessDelta = { delta ->
-                                                    val base = customWindowBrightness
-                                                        ?: BrightnessController.resolveCurrentBrightness(window, this@MainActivity)
-                                                    val next = BrightnessController.applyDelta(base, delta)
-                                                    customWindowBrightness = next
-                                                    BrightnessController.applyWindowBrightness(window, next)
-                                                    brightnessOverlayValue = next
-                                                }
-                                                view.onBrightnessDragEnd = {
-                                                    isDraggingBrightness = false
-                                                }
-                                            },
-                                            onRelease = { view -> view.destroyViews() },
-                                            modifier = Modifier.fillMaxSize()
-                                        )
+                                                },
+                                                onRelease = { view ->
+                                                    if (readerViewRef === view) readerViewRef = null
+                                                    view.destroyViews()
+                                                },
+                                                modifier = Modifier.fillMaxSize()
+                                            )
 
-                                        brightnessOverlayValue?.let { level ->
-                                            val percent = BrightnessController.toPercent(level)
-                                            Column(
-                                                horizontalAlignment = Alignment.CenterHorizontally,
-                                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                                                modifier = Modifier
-                                                    .align(Alignment.CenterStart)
-                                                    .padding(start = 16.dp)
-                                                    .clip(RoundedCornerShape(16.dp))
-                                                    .background(Color(tokens.surface).copy(alpha = 0.90f))
-                                                    .border(
-                                                        1.dp,
-                                                        Color(tokens.accent).copy(alpha = 0.45f),
-                                                        RoundedCornerShape(16.dp)
-                                                    )
-                                                    .padding(horizontal = 10.dp, vertical = 12.dp)
-                                            ) {
-                                                Box(
-                                                    contentAlignment = Alignment.BottomCenter,
+                                            brightnessOverlayValue?.let { level ->
+                                                val percent = BrightnessController.toPercent(level)
+                                                Column(
+                                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                                    verticalArrangement = Arrangement.spacedBy(8.dp),
                                                     modifier = Modifier
-                                                        .width(6.dp)
-                                                        .height(140.dp)
-                                                        .clip(RoundedCornerShape(3.dp))
-                                                        .background(Color(tokens.textSecondary).copy(alpha = 0.25f))
+                                                        .align(Alignment.CenterStart)
+                                                        .padding(start = 16.dp)
+                                                        .clip(RoundedCornerShape(16.dp))
+                                                        .background(Color(tokens.surface).copy(alpha = 0.90f))
+                                                        .border(
+                                                            1.dp,
+                                                            Color(tokens.accent).copy(alpha = 0.45f),
+                                                            RoundedCornerShape(16.dp)
+                                                        )
+                                                        .padding(horizontal = 10.dp, vertical = 12.dp)
                                                 ) {
                                                     Box(
+                                                        contentAlignment = Alignment.BottomCenter,
                                                         modifier = Modifier
-                                                            .fillMaxWidth()
-                                                            .fillMaxHeight(level.coerceIn(0.01f, 1f))
+                                                            .width(6.dp)
+                                                            .height(140.dp)
                                                             .clip(RoundedCornerShape(3.dp))
-                                                            .background(Color(tokens.accent))
+                                                            .background(Color(tokens.textSecondary).copy(alpha = 0.25f))
+                                                    ) {
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .fillMaxWidth()
+                                                                .fillMaxHeight(level.coerceIn(0.01f, 1f))
+                                                                .clip(RoundedCornerShape(3.dp))
+                                                                .background(Color(tokens.accent))
+                                                        )
+                                                    }
+                                                    Text(
+                                                        text = "$percent%",
+                                                        color = Color(tokens.textPrimary),
+                                                        fontSize = 11.sp
                                                     )
                                                 }
-                                                Text(
-                                                    text = "$percent%",
-                                                    color = Color(tokens.textPrimary),
-                                                    fontSize = 11.sp
-                                                )
                                             }
                                         }
-                                    }
 
-                                if (settings.library.canShowReaderProgress) {
-                                    val summary = remember(
-                                        active.document,
-                                        liveChapter,
-                                        livePage,
-                                        liveTotalPages,
-                                        measuredChapterPages
-                                    ) {
-                                        estimateBookPageSummary(
-                                            document = active.document,
-                                            chapterIndex = liveChapter,
-                                            pageIndex = livePage,
-                                            totalPagesInChapter = liveTotalPages,
-                                            measuredChapterPages = measuredChapterPages
-                                        )
-                                    }
-                                    val clampedPercent = livePercent.coerceIn(0, 100)
-                                    val leftText = formatReaderProgressLeft(
-                                        summary = summary,
-                                        showTotalPages = settings.library.showReaderTotalPages,
-                                        showChapterPages = settings.library.showReaderChapterPages
-                                    )
-                                    val rightText = if (settings.library.showReaderPercent) "$clampedPercent%" else ""
-
-                                    Column(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .background(readerBgColor)
-                                            .clickable(enabled = !settings.appearance.showActionBar) {
-                                                toggleActionBarReveal()
+                                        if (settings.library.canShowReaderProgress) {
+                                            val summary = remember(
+                                                active.document,
+                                                liveChapter,
+                                                livePage,
+                                                liveTotalPages,
+                                                measuredChapterPages
+                                            ) {
+                                                estimateBookPageSummary(
+                                                    document = active.document,
+                                                    chapterIndex = liveChapter,
+                                                    pageIndex = livePage,
+                                                    totalPagesInChapter = liveTotalPages,
+                                                    measuredChapterPages = measuredChapterPages
+                                                )
                                             }
-                                    ) {
-                                        LinearProgressIndicator(
-                                            progress = { clampedPercent / 100f },
-                                            color = readerAccentColor,
-                                            trackColor = readerTextColor.copy(alpha = 0.14f),
-                                            drawStopIndicator = {},
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .height(2.dp)
-                                        )
-                                        if (leftText.isNotEmpty() || rightText.isNotEmpty()) {
-                                            Row(
-                                                horizontalArrangement = Arrangement.SpaceBetween,
-                                                verticalAlignment = Alignment.CenterVertically,
+                                            val clampedPercent = livePercent.coerceIn(0, 100)
+                                            val leftText = formatReaderProgressLeft(
+                                                summary = summary,
+                                                showTotalPages = settings.library.showReaderTotalPages,
+                                                showChapterPages = settings.library.showReaderChapterPages
+                                            )
+                                            val rightText = if (settings.library.showReaderPercent) "$clampedPercent%" else ""
+
+                                            Column(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
-                                                    .padding(horizontal = 12.dp, vertical = 3.dp)
+                                                    .background(readerBgColor)
+                                                    .clickable { toggleReaderOverlay() }
                                             ) {
-                                                Text(
-                                                    text = leftText,
-                                                    color = readerTextColor.copy(alpha = 0.65f),
-                                                    fontSize = 11.sp
+                                                LinearProgressIndicator(
+                                                    progress = { clampedPercent / 100f },
+                                                    color = readerAccentColor,
+                                                    trackColor = readerTextColor.copy(alpha = 0.14f),
+                                                    drawStopIndicator = {},
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .height(2.dp)
                                                 )
-                                                Text(
-                                                    text = rightText,
-                                                    color = readerTextColor.copy(alpha = 0.65f),
-                                                    fontSize = 11.sp
-                                                )
+                                                if (leftText.isNotEmpty() || rightText.isNotEmpty()) {
+                                                    Row(
+                                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .padding(horizontal = 12.dp, vertical = 3.dp)
+                                                    ) {
+                                                        Text(
+                                                            text = leftText,
+                                                            color = readerTextColor.copy(alpha = 0.65f),
+                                                            fontSize = 11.sp
+                                                        )
+                                                        Text(
+                                                            text = rightText,
+                                                            color = readerTextColor.copy(alpha = 0.65f),
+                                                            fontSize = 11.sp
+                                                        )
+                                                    }
+                                                }
                                             }
                                         }
                                     }
+
+                                    ReaderOverlay(
+                                        visible = readerOverlayVisible,
+                                        bookTitle = overlayTitle,
+                                        bookAuthors = overlayAuthors,
+                                        document = active.document,
+                                        currentChapterIndex = liveChapter,
+                                        currentPageIndex = livePage,
+                                        totalPagesInChapter = liveTotalPages,
+                                        currentPercent = livePercent,
+                                        measuredChapterPages = measuredChapterPages,
+                                        tokens = tokens,
+                                        host = host,
+                                        registry = screenRegistry,
+                                        currentRoute = currentRoute,
+                                        applyStatusBarPadding = !reserveStatusBarSpace,
+                                        applyNavigationBarPadding = !reserveActionBarSpace,
+                                        onDismiss = { readerOverlayVisible = false },
+                                        onBackToShelf = {
+                                            readerOverlayVisible = false
+                                            openedBook = null
+                                            progressByBookId = progressStore.loadAll()
+                                            lastActiveBookId = progressStore.getLastActiveBookId()
+                                        },
+                                        onToggleDarkLight = {
+                                            val targetThemeId = if (tokens.isDark) "light" else "dark"
+                                            val updated = settings.copy(
+                                                appearance = settings.appearance.copy(
+                                                    useSystemTheme = false,
+                                                    themeId = targetThemeId
+                                                )
+                                            )
+                                            settings = updated
+                                            settingsStore.save(updated)
+                                        },
+                                        onNavigate = navigateTo,
+                                        onSeekTo = { target ->
+                                            readerViewRef?.seekToPosition(
+                                                chapterIndex = target.chapterIndex,
+                                                pageFraction = target.pageFractionInChapter
+                                            )
+                                        }
+                                    )
                                 }
-                            }
                             }
                         }
                         isOpeningBook -> {
@@ -963,10 +1040,12 @@ class MainActivity : ComponentActivity() {
                                                         val matchedUri = book.fileUri.ifBlank {
                                                             shelf.firstOrNull { it.id == bookId }?.fileUri.orEmpty()
                                                         }
-                                                        val updatedProgress = withContext(Dispatchers.IO) {
-                                                            progressStore.markActive(bookId, matchedUri)
+                                                        val openResult = withContext(Dispatchers.IO) {
+                                                            progressStore.markActive(bookId, matchedUri) to
+                                                                libraryStore.touchAddedAt(bookId, matchedUri)
                                                         }
-                                                        progressByBookId = updatedProgress
+                                                        progressByBookId = openResult.first
+                                                        shelf = openResult.second
                                                         lastActiveBookId = bookId
                                                         openedBook = book.copy(fileUri = matchedUri)
                                                     } finally {

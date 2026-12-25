@@ -16,6 +16,7 @@ import com.moreader.core.BookDocument
 import com.moreader.core.ReaderCssCodec
 import com.moreader.core.ThemeTokens
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /**
  * 3-слотовый контейнер читалки (prev / current / next [BookWebView]):
@@ -109,6 +110,42 @@ class BookReaderView(context: Context) : FrameLayout(context) {
         syncSlotRolesAndVisibility()
         currentView.scheduleChapterLoad(chapterIndex, jumpToLastPage = false, startPage = startPage.coerceAtLeast(0))
         preloadAdjacentChapters()
+    }
+
+    fun seekToPosition(chapterIndex: Int, pageFraction: Float) {
+        val doc = document ?: return
+        val tokens = theme ?: return
+        if (doc.chapters.isEmpty()) return
+        val safeChapter = chapterIndex.coerceIn(0, doc.chapters.lastIndex)
+        val safeFraction = pageFraction.coerceIn(0f, 1f)
+        chapterAnimator?.cancel()
+
+        if (safeChapter == currentChapterIndex && !currentView.isChapterLoading) {
+            val maxPage = (currentView.totalPages - 1).coerceAtLeast(0)
+            val targetPage = (safeFraction * maxPage).roundToInt().coerceIn(0, maxPage)
+            currentView.animateToPageInChapter(targetPage, durationMs = 0)
+            return
+        }
+
+        currentChapterIndex = safeChapter
+        currentView.bindContext(doc, tokens)
+        syncSlotRolesAndVisibility()
+        currentView.scheduleChapterLoad(
+            index = safeChapter,
+            jumpToLastPage = false,
+            startPage = 0,
+            startFraction = safeFraction
+        )
+        preloadAdjacentChapters()
+    }
+
+    fun updateTheme(newTokens: ThemeTokens) {
+        if (theme == newTokens) return
+        theme = newTokens
+        applyBackgroundColor(newTokens)
+        currentView.updateThemeLive(newTokens, pinToLastPage = false)
+        prevView.updateThemeLive(newTokens, pinToLastPage = true)
+        nextView.updateThemeLive(newTokens, pinToLastPage = false)
     }
 
     fun nextPage() {
@@ -258,7 +295,7 @@ class BookReaderView(context: Context) : FrameLayout(context) {
                     when {
                         event.x > w * 0.7f -> nextPage()
                         event.x < w * 0.3f -> prevPage()
-                        event.y >= h * 0.72f -> onBottomCenterTap?.invoke()
+                        event.y >= h * 0.5f -> onBottomCenterTap?.invoke()
                     }
                 }
             }

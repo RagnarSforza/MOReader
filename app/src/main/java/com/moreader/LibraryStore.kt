@@ -150,6 +150,30 @@ class LibraryStore(context: Context) {
     }
 
     @Synchronized
+    fun touchAddedAt(
+        bookId: String,
+        fileUri: String? = null,
+        timestamp: Long = System.currentTimeMillis()
+    ): List<LibraryBook> {
+        val current = loadAll()
+        var changed = false
+        val updated = current.map { book ->
+            val matches = (bookId.isNotBlank() && book.id == bookId) ||
+                (!fileUri.isNullOrBlank() && book.fileUri == fileUri)
+            if (matches && book.addedAt != timestamp) {
+                changed = true
+                book.copy(addedAt = timestamp)
+            } else {
+                book
+            }
+        }
+        if (changed) {
+            saveAll(updated)
+        }
+        return updated
+    }
+
+    @Synchronized
     fun removeByUri(fileUri: String): List<LibraryBook> {
         val current = loadAll()
         val removed = current.filter { it.fileUri == fileUri }

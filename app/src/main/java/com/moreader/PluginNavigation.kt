@@ -117,6 +117,135 @@ fun resolvePluginMenuTitle(plugin: NavigablePlugin, registry: PluginScreenRegist
 }
 
 @Composable
+fun AppNavigationMenuButton(
+    tokens: ThemeTokens,
+    host: PluginHost,
+    registry: PluginScreenRegistry,
+    currentRoute: AppRoute,
+    onNavigate: (AppRoute) -> Unit,
+    modifier: Modifier = Modifier,
+    isReading: Boolean = false,
+    onOpenActiveBook: (() -> Unit)? = LocalActiveBookAction.current,
+    extraMenuItems: List<TopBarMenuItem> = emptyList()
+) {
+    val fg = Color(tokens.textPrimary)
+    val surface = Color(tokens.surface)
+    val accent = Color(tokens.accent)
+    var menuExpanded by remember { mutableStateOf(false) }
+    val navigablePlugins = remember(host) { host.getNavigablePlugins() }
+
+    Box(modifier = modifier) {
+        Text(
+            text = "⋮",
+            color = accent,
+            fontSize = 24.sp,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier
+                .clickable { menuExpanded = true }
+                .padding(horizontal = 8.dp, vertical = 4.dp)
+        )
+
+        DropdownMenu(
+            expanded = menuExpanded,
+            onDismissRequest = { menuExpanded = false },
+            modifier = Modifier.background(surface)
+        ) {
+            val bookshelfSelected = !isReading && currentRoute == AppRoute.Bookshelf
+            DropdownMenuItem(
+                text = {
+                    Text(
+                        text = stringResource(R.string.menu_bookshelf),
+                        color = if (bookshelfSelected) accent else fg,
+                        fontWeight = if (bookshelfSelected) FontWeight.SemiBold else FontWeight.Normal
+                    )
+                },
+                onClick = {
+                    menuExpanded = false
+                    onNavigate(AppRoute.Bookshelf)
+                }
+            )
+
+            DropdownMenuItem(
+                enabled = isReading || onOpenActiveBook != null,
+                text = {
+                    Text(
+                        text = stringResource(R.string.action_read),
+                        color = when {
+                            isReading -> accent
+                            onOpenActiveBook != null -> fg
+                            else -> fg.copy(alpha = 0.45f)
+                        },
+                        fontWeight = if (isReading) FontWeight.SemiBold else FontWeight.Normal
+                    )
+                },
+                onClick = {
+                    menuExpanded = false
+                    onOpenActiveBook?.invoke()
+                }
+            )
+
+            navigablePlugins.forEach { plugin ->
+                val pluginRoute = AppRoute.Plugin(plugin.routeId)
+                val selected = !isReading && currentRoute == pluginRoute
+                val label = resolvePluginMenuTitle(plugin, registry)
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            text = label,
+                            color = if (selected) accent else fg,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+                        )
+                    },
+                    onClick = {
+                        menuExpanded = false
+                        onNavigate(pluginRoute)
+                    }
+                )
+            }
+
+            val settingsSelected = !isReading && currentRoute == AppRoute.Settings
+            DropdownMenuItem(
+                text = {
+                    Text(
+                        text = stringResource(R.string.settings_title),
+                        color = if (settingsSelected) accent else fg,
+                        fontWeight = if (settingsSelected) FontWeight.SemiBold else FontWeight.Normal
+                    )
+                },
+                onClick = {
+                    menuExpanded = false
+                    onNavigate(AppRoute.Settings)
+                }
+            )
+
+            if (extraMenuItems.isNotEmpty()) {
+                HorizontalDivider(
+                    color = fg.copy(alpha = 0.14f),
+                    modifier = Modifier.padding(vertical = 4.dp)
+                )
+            }
+
+            extraMenuItems.forEach { item ->
+                DropdownMenuItem(
+                    enabled = item.enabled,
+                    text = {
+                        Text(
+                            text = item.label,
+                            color = if (item.enabled) fg else fg.copy(alpha = 0.45f),
+                            fontWeight = FontWeight.Normal
+                        )
+                    },
+                    onClick = {
+                        menuExpanded = false
+                        item.onClick()
+                    }
+                )
+            }
+        }
+    }
+}
+
+@Composable
 fun AppTopBar(
     title: String,
     tokens: ThemeTokens,
@@ -131,10 +260,7 @@ fun AppTopBar(
     actions: @Composable RowScope.() -> Unit = {}
 ) {
     val fg = Color(tokens.textPrimary)
-    val surface = Color(tokens.surface)
     val accent = Color(tokens.accent)
-    var menuExpanded by remember { mutableStateOf(false) }
-    val navigablePlugins = remember(host) { host.getNavigablePlugins() }
 
     Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -173,109 +299,15 @@ fun AppTopBar(
         ) {
             actions()
 
-            Box {
-                Text(
-                    text = "⋮",
-                    color = accent,
-                    fontSize = 24.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier
-                        .clickable { menuExpanded = true }
-                        .padding(horizontal = 8.dp, vertical = 4.dp)
-                )
-
-                DropdownMenu(
-                    expanded = menuExpanded,
-                    onDismissRequest = { menuExpanded = false },
-                    modifier = Modifier.background(surface)
-                ) {
-                    DropdownMenuItem(
-                        text = {
-                            Text(
-                                text = stringResource(R.string.menu_bookshelf),
-                                color = if (currentRoute == AppRoute.Bookshelf) accent else fg,
-                                fontWeight = if (currentRoute == AppRoute.Bookshelf) FontWeight.SemiBold else FontWeight.Normal
-                            )
-                        },
-                        onClick = {
-                            menuExpanded = false
-                            onNavigate(AppRoute.Bookshelf)
-                        }
-                    )
-
-                    DropdownMenuItem(
-                        enabled = onOpenActiveBook != null,
-                        text = {
-                            Text(
-                                text = stringResource(R.string.action_read),
-                                color = if (onOpenActiveBook != null) fg else fg.copy(alpha = 0.45f),
-                                fontWeight = FontWeight.Normal
-                            )
-                        },
-                        onClick = {
-                            menuExpanded = false
-                            onOpenActiveBook?.invoke()
-                        }
-                    )
-
-                    navigablePlugins.forEach { plugin ->
-                        val pluginRoute = AppRoute.Plugin(plugin.routeId)
-                        val selected = currentRoute == pluginRoute
-                        val label = resolvePluginMenuTitle(plugin, registry)
-                        DropdownMenuItem(
-                            text = {
-                                Text(
-                                    text = label,
-                                    color = if (selected) accent else fg,
-                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
-                                )
-                            },
-                            onClick = {
-                                menuExpanded = false
-                                onNavigate(pluginRoute)
-                            }
-                        )
-                    }
-
-                    DropdownMenuItem(
-                        text = {
-                            Text(
-                                text = stringResource(R.string.settings_title),
-                                color = if (currentRoute == AppRoute.Settings) accent else fg,
-                                fontWeight = if (currentRoute == AppRoute.Settings) FontWeight.SemiBold else FontWeight.Normal
-                            )
-                        },
-                        onClick = {
-                            menuExpanded = false
-                            onNavigate(AppRoute.Settings)
-                        }
-                    )
-
-                    if (extraMenuItems.isNotEmpty()) {
-                        HorizontalDivider(
-                            color = fg.copy(alpha = 0.14f),
-                            modifier = Modifier.padding(vertical = 4.dp)
-                        )
-                    }
-
-                    extraMenuItems.forEach { item ->
-                        DropdownMenuItem(
-                            enabled = item.enabled,
-                            text = {
-                                Text(
-                                    text = item.label,
-                                    color = if (item.enabled) fg else fg.copy(alpha = 0.45f),
-                                    fontWeight = FontWeight.Normal
-                                )
-                            },
-                            onClick = {
-                                menuExpanded = false
-                                item.onClick()
-                            }
-                        )
-                    }
-                }
-            }
+            AppNavigationMenuButton(
+                tokens = tokens,
+                host = host,
+                registry = registry,
+                currentRoute = currentRoute,
+                onNavigate = onNavigate,
+                onOpenActiveBook = onOpenActiveBook,
+                extraMenuItems = extraMenuItems
+            )
         }
     }
 }

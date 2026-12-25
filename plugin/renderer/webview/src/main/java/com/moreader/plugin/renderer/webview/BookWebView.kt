@@ -17,8 +17,16 @@ import android.webkit.WebViewClient
 import com.moreader.core.BookDocument
 import com.moreader.core.ReaderCssCodec
 import com.moreader.core.ThemeTokens
+import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import kotlin.math.abs
+
+private data class PendingChapterLoad(
+    val index: Int,
+    val jumpToLastPage: Boolean,
+    val startPage: Int,
+    val startFraction: Float?
+)
 
 @SuppressLint("SetJavaScriptEnabled")
 class BookWebView(context: Context) : WebView(context) {
@@ -31,7 +39,8 @@ class BookWebView(context: Context) : WebView(context) {
         private set
     private var pendingJumpToLastPage: Boolean = false
     private var pendingStartPage: Int = 0
-    private var pendingInitialLoad: Triple<Int, Boolean, Int>? = null
+    private var pendingStartFraction: Float? = null
+    private var pendingInitialLoad: PendingChapterLoad? = null
     internal var hostedInReaderPager: Boolean = false
     internal var isBackgroundSlot: Boolean = false
 
@@ -124,9 +133,11 @@ class BookWebView(context: Context) : WebView(context) {
             override fun onPageFinished(view: WebView?, url: String?) {
                 val goToLast = pendingJumpToLastPage
                 val startPage = pendingStartPage
+                val startFractionArg = pendingStartFraction?.toString() ?: "null"
                 pendingJumpToLastPage = false
                 pendingStartPage = 0
-                evaluateJavascript("window.__moreader ? window.__moreader.init($goToLast, $startPage) : '';") { result ->
+                pendingStartFraction = null
+                evaluateJavascript("window.__moreader ? window.__moreader.init($goToLast, $startPage, $startFractionArg) : '';") { result ->
                     isChapterLoading = false
                     syncPageState(result, notifyPosition = !isBackgroundSlot)
                     onChapterReady?.invoke(currentChapterIndex, currentPage, totalPages)
@@ -153,7 +164,12 @@ class BookWebView(context: Context) : WebView(context) {
             val pending = pendingInitialLoad
             if (pending != null) {
                 pendingInitialLoad = null
-                loadChapter(pending.first, jumpToLastPage = pending.second, startPage = pending.third)
+                loadChapter(
+                    index = pending.index,
+                    jumpToLastPage = pending.jumpToLastPage,
+                    startPage = pending.startPage,
+                    startFraction = pending.startFraction
+                )
                 return
             }
             if (w != oldw || h != oldh) {
@@ -270,7 +286,7 @@ class BookWebView(context: Context) : WebView(context) {
                     when {
                         event.x > w * 0.7f -> nextPage()
                         event.x < w * 0.3f -> prevPage()
-                        event.y >= h * 0.72f -> onBottomCenterTap?.invoke()
+                        event.y >= h * 0.5f -> onBottomCenterTap?.invoke()
                     }
                 }
             }
@@ -307,20 +323,31 @@ class BookWebView(context: Context) : WebView(context) {
         applyTheme(tokens)
     }
 
-    internal fun scheduleChapterLoad(index: Int, jumpToLastPage: Boolean = false, startPage: Int = 0) {
+    internal fun scheduleChapterLoad(
+        index: Int,
+        jumpToLastPage: Boolean = false,
+        startPage: Int = 0,
+        startFraction: Float? = null
+    ) {
         val doc = document ?: return
         if (index !in doc.chapters.indices) return
         val safeStart = if (jumpToLastPage) 0 else startPage.coerceAtLeast(0)
+        val safeFraction = if (jumpToLastPage) null else startFraction?.coerceIn(0f, 1f)
         if (width > 0 && height > 0) {
             pendingInitialLoad = null
-            loadChapter(index, jumpToLastPage = jumpToLastPage, startPage = safeStart)
+            loadChapter(index, jumpToLastPage = jumpToLastPage, startPage = safeStart, startFraction = safeFraction)
         } else {
-            pendingInitialLoad = Triple(index, jumpToLastPage, safeStart)
+            pendingInitialLoad = PendingChapterLoad(index, jumpToLastPage, safeStart, safeFraction)
             post {
                 val pending = pendingInitialLoad ?: return@post
                 if (width > 0 && height > 0) {
                     pendingInitialLoad = null
-                    loadChapter(pending.first, jumpToLastPage = pending.second, startPage = pending.third)
+                    loadChapter(
+                        index = pending.index,
+                        jumpToLastPage = pending.jumpToLastPage,
+                        startPage = pending.startPage,
+                        startFraction = pending.startFraction
+                    )
                 }
             }
         }
@@ -344,7 +371,52 @@ class BookWebView(context: Context) : WebView(context) {
         setBackgroundColor(bgColor)
     }
 
-    fun loadChapter(index: Int, jumpToLastPage: Boolean = false, startPage: Int = 0) {
+    internal fun updateThemeLive(tokens: ThemeTokens, pinToLastPage: Boolean = false) {
+        applyTheme(tokens)
+        if (currentChapterIndex < 0) return
+        if (isChapterLoading) {
+            loadChapter(
+                index = currentChapterIndex,
+                jumpToLastPage = pinToLastPage,
+                startPage = currentPage,
+                startFraction = pendingStartFraction
+            )
+            return
+        }
+        val bg = JSONObject.quote(tokens.background.toCssHex())
+        val fg = JSONObject.quote(tokens.textPrimary.toCssHex())
+        val link = JSONObject.quote(tokens.link.toCssHex())
+        val css = JSONObject.quote(tokens.readerCss.replace("</style>", "", ignoreCase = true))
+        val js = """
+            (function() {
+                var root = document.documentElement;
+                if (root) {
+                    root.style.setProperty('--theme-fallback-bg', $bg);
+                    root.style.setProperty('--theme-fallback-text', $fg);
+                    root.style.setProperty('--theme-fallback-link', $link);
+                }
+                var styleEl = document.getElementById('moreader-theme-css');
+                if (styleEl) {
+                    styleEl.textContent = $css;
+                }
+                if (!window.__moreader) return '';
+                var res = window.__moreader.relayout();
+                ${if (pinToLastPage) "var parts = res.split(':'); if (parts.length === 2) { res = window.__moreader.goToPage(Math.max(0, parseInt(parts[1], 10) - 1)); }" else ""}
+                return res;
+            })();
+        """.trimIndent()
+        evaluateJavascript(js) { result ->
+            syncPageState(result, notifyPosition = !isBackgroundSlot)
+            invalidate()
+        }
+    }
+
+    fun loadChapter(
+        index: Int,
+        jumpToLastPage: Boolean = false,
+        startPage: Int = 0,
+        startFraction: Float? = null
+    ) {
         val doc = document ?: return
         val tokens = theme ?: return
 
@@ -359,9 +431,16 @@ class BookWebView(context: Context) : WebView(context) {
         isChapterLoading = true
         pendingJumpToLastPage = jumpToLastPage
         pendingStartPage = if (jumpToLastPage) 0 else startPage.coerceAtLeast(0)
+        pendingStartFraction = if (jumpToLastPage) null else startFraction?.coerceIn(0f, 1f)
 
         val chapter = doc.chapters[index]
-        val html = injectPaginationAndTheme(chapter.htmlBody, tokens, jumpToLastPage, pendingStartPage)
+        val html = injectPaginationAndTheme(
+            rawHtml = chapter.htmlBody,
+            tokens = tokens,
+            jumpToLastPage = jumpToLastPage,
+            startPage = pendingStartPage,
+            startFraction = pendingStartFraction
+        )
         val baseUrl = "https://book.local/${chapter.id}"
 
         loadDataWithBaseURL(baseUrl, html, "text/html", "UTF-8", null)
@@ -458,12 +537,14 @@ class BookWebView(context: Context) : WebView(context) {
         rawHtml: String,
         tokens: ThemeTokens,
         jumpToLastPage: Boolean,
-        startPage: Int
+        startPage: Int,
+        startFraction: Float? = null
     ): String {
         val bg = tokens.background.toCssHex()
         val fg = tokens.textPrimary.toCssHex()
         val link = tokens.link.toCssHex()
         val themeCss = tokens.readerCss.replace("</style>", "", ignoreCase = true)
+        val startFractionJs = startFraction?.toString() ?: "null"
 
         val headInjection = """
             <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
@@ -474,7 +555,7 @@ class BookWebView(context: Context) : WebView(context) {
                     width: 100% !important;
                     height: 100% !important;
                     overflow: hidden !important;
-                    background-color: var(--reader-bg, $bg) !important;
+                    background-color: var(--reader-bg, var(--theme-fallback-bg, $bg)) !important;
                     -webkit-text-size-adjust: 100% !important;
                 }
                 body {
@@ -488,15 +569,15 @@ class BookWebView(context: Context) : WebView(context) {
                     column-gap: calc(2 * var(--reader-padding-h, 18px)) !important;
                     column-fill: auto !important;
                     overflow: visible !important;
-                    background-color: var(--reader-bg, $bg) !important;
-                    color: var(--reader-text, $fg) !important;
+                    background-color: var(--reader-bg, var(--theme-fallback-bg, $bg)) !important;
+                    color: var(--reader-text, var(--theme-fallback-text, $fg)) !important;
                     overflow-wrap: break-word;
                     word-wrap: break-word;
                     will-change: transform;
                     transform: translate3d(0, 0, 0);
                 }
                 a, a:link, a:visited {
-                    color: var(--reader-link, $link) !important;
+                    color: var(--reader-link, var(--theme-fallback-link, $link)) !important;
                     overflow-wrap: anywhere;
                 }
                 img {
@@ -573,11 +654,13 @@ $themeCss
                     }
 
                     window.__moreader = {
-                        init: function(goToLast, startPage) {
+                        init: function(goToLast, startPage, startFraction) {
                             if (!layout(false)) return state();
                             if (!userNavigated) {
                                 if (goToLast) {
                                     page = Math.max(0, totalPages - 1);
+                                } else if (typeof startFraction === 'number' && startFraction >= 0) {
+                                    page = Math.max(0, Math.min(totalPages - 1, Math.round(startFraction * Math.max(0, totalPages - 1))));
                                 } else if (typeof startPage === 'number' && startPage > 0) {
                                     page = Math.max(0, Math.min(totalPages - 1, startPage));
                                 }
@@ -610,7 +693,7 @@ $themeCss
                         if (!document.documentElement.lang && docLang) {
                             document.documentElement.lang = docLang;
                         }
-                        window.__moreader.init($jumpToLastPage, $startPage);
+                        window.__moreader.init($jumpToLastPage, $startPage, $startFractionJs);
                     });
                     window.addEventListener('load', function() {
                         layout(true);

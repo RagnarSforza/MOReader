@@ -506,4 +506,51 @@ class BookshelfFunctionalTest {
         composeRule.onNodeWithText("Earthsea 3").assertIsDisplayed()
         assertEquals(0, composeRule.onAllNodesWithText("Amber 1").fetchSemanticsNodes().size)
     }
+
+    @Test
+    fun openingBookTouchesDateAndMovesItFirstInDateSort() {
+        val host = PluginHost()
+        val registry = PluginScreenRegistry()
+        var booksState by mutableStateOf(
+            listOf(
+                LibraryBook("old", "/old.fb2", "old.fb2", "Older Book", listOf("Author One"), addedAt = 1_000L),
+                LibraryBook("new", "/new.fb2", "new.fb2", "Newer Book", listOf("Author Two"), addedAt = 5_000L)
+            )
+        )
+
+        composeRule.setContent {
+            BookshelfScreen(
+                books = booksState,
+                viewMode = LibraryViewMode.LIST,
+                gridColumns = 3,
+                defaultSort = LibrarySortBy.DATE_ADDED,
+                notifications = NotificationSettings(),
+                isSyncing = false,
+                statusMessage = null,
+                tokens = darkTokens,
+                host = host,
+                registry = registry,
+                currentRoute = AppRoute.Bookshelf,
+                onBookClick = { clicked ->
+                    booksState = booksState.map {
+                        if (it.id == clicked.id) it.copy(addedAt = 10_000L) else it
+                    }
+                },
+                onSyncClick = {},
+                onDismissStatus = {},
+                onNavigate = {}
+            )
+        }
+
+        val yNewBefore = composeRule.onNodeWithText("Newer Book").fetchSemanticsNode().boundsInRoot.top
+        val yOldBefore = composeRule.onNodeWithText("Older Book").fetchSemanticsNode().boundsInRoot.top
+        assertTrue("Newer Book should be above Older Book initially", yNewBefore < yOldBefore)
+
+        composeRule.onNodeWithText("Older Book").performClick()
+        composeRule.waitForIdle()
+
+        val yOldAfter = composeRule.onNodeWithText("Older Book").fetchSemanticsNode().boundsInRoot.top
+        val yNewAfter = composeRule.onNodeWithText("Newer Book").fetchSemanticsNode().boundsInRoot.top
+        assertTrue("Opened Older Book should move above Newer Book", yOldAfter < yNewAfter)
+    }
 }

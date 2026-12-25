@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Bookmark ribbon fluttering at top-left -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M48,37 C45,32 39,32 33,34 L36,37 L32,39 C38,38 43,38 46,41 Z" />
+    <!-- Hardcover tome body with glowing eye cutouts (evenOdd fillType) -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M42,38 L64,34 L67,37 L67,71 L45,75 L42,72 Z M49,49 L55,51 L54,54 L49,53 Z M63,47 L57,50 L58,53 L63,51 Z" />
+    <!-- Left brochure held akimbo -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M24,49 L39,52 L38,58 L23,55 Z M34,57 L39,58 L37,65 L33,64 Z" />
+    <!-- Right brochure held akimbo -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M84,46 L69,49 L70,55 L85,52 Z M74,54 L69,55 L71,62 L75,61 Z" />
+</vector>

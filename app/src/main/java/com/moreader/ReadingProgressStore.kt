@@ -153,6 +153,97 @@ fun formatReaderProgressLeft(
     }
 }
 
+data class BookSeekTarget(
+    val chapterIndex: Int,
+    val pageFractionInChapter: Float,
+    val estimatedBookPage: Int,
+    val totalBookPages: Int,
+    val chapterCount: Int,
+    val progressPercent: Int,
+    val chapterTitle: String?
+)
+
+fun resolveBookSeekTarget(
+    document: BookDocument,
+    fraction: Float,
+    currentChapterIndex: Int = 0,
+    currentTotalPagesInChapter: Int = 1,
+    measuredChapterPages: Map<Int, Int> = emptyMap(),
+    charsPerPageHint: Double = 1200.0
+): BookSeekTarget {
+    val chapters = document.chapters
+    if (chapters.isEmpty()) {
+        return BookSeekTarget(
+            chapterIndex = 0,
+            pageFractionInChapter = 0f,
+            estimatedBookPage = 1,
+            totalBookPages = 1,
+            chapterCount = 0,
+            progressPercent = 0,
+            chapterTitle = null
+        )
+    }
+
+    val clamped = fraction.coerceIn(0f, 1f)
+    val weights = chapters.map { it.htmlBody.length.coerceAtLeast(1).toDouble() }
+    val totalWeight = weights.sum().coerceAtLeast(1.0)
+
+    val targetChapter: Int
+    val pageFraction: Float
+    when {
+        clamped <= 0f -> {
+            targetChapter = 0
+            pageFraction = 0f
+        }
+        clamped >= 1f -> {
+            targetChapter = chapters.lastIndex
+            pageFraction = 1f
+        }
+        else -> {
+            val targetWeight = clamped.toDouble() * totalWeight
+            var acc = 0.0
+            var foundIdx = chapters.lastIndex
+            for (i in chapters.indices) {
+                val nextAcc = acc + weights[i]
+                if (targetWeight <= nextAcc || i == chapters.lastIndex) {
+                    foundIdx = i
+                    break
+                }
+                acc = nextAcc
+            }
+            targetChapter = foundIdx
+            pageFraction = ((targetWeight - acc) / weights[foundIdx]).toFloat().coerceIn(0f, 1f)
+        }
+    }
+
+    val baselineSummary = estimateBookPageSummary(
+        document = document,
+        chapterIndex = currentChapterIndex.coerceIn(0, chapters.lastIndex),
+        pageIndex = 0,
+        totalPagesInChapter = currentTotalPagesInChapter.coerceAtLeast(1),
+        measuredChapterPages = measuredChapterPages,
+        charsPerPageHint = charsPerPageHint
+    )
+    val totalBookPages = baselineSummary.totalBookPages.coerceAtLeast(1)
+    val estimatedBookPage = when {
+        clamped <= 0f -> 1
+        clamped >= 1f -> totalBookPages
+        else -> ((clamped * (totalBookPages - 1)).roundToInt() + 1).coerceIn(1, totalBookPages)
+    }
+    val progressPercent = (clamped * 100f).roundToInt().coerceIn(0, 100)
+    val chapterTitle = chapters[targetChapter].title?.trim()?.ifBlank { null }
+
+    return BookSeekTarget(
+        chapterIndex = targetChapter,
+        pageFractionInChapter = pageFraction,
+        estimatedBookPage = estimatedBookPage,
+        totalBookPages = totalBookPages,
+        chapterCount = chapters.size,
+        progressPercent = progressPercent,
+        chapterTitle = chapterTitle
+    )
+}
+
 class ReadingProgressStore(context: Context) {
 
     private val file = File(context.filesDir, "reading_progress.json")
