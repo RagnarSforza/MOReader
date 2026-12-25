@@ -104,6 +104,8 @@ class ThemeStore(context: Context) {
             put("buttonBackground", t.ui.buttonBackground.toHexString())
             put("buttonText", t.ui.buttonText.toHexString())
             put("link", t.ui.link.toHexString())
+            put("success", t.ui.success.toHexString())
+            put("error", t.ui.error.toHexString())
             put("fontFamily", t.ui.fontFamily)
             put("fontScale", t.ui.fontScale.toDouble())
         })
@@ -117,9 +119,11 @@ class ThemeStore(context: Context) {
         val defSurface = if (isDark) 0xFF1E1E1EL else 0xFFFFFFFFL
         val defText = if (isDark) 0xFFE4E4E7L else 0xFF1C1B1FL
         val defTextSec = if (isDark) 0xFFA1A1AAL else 0xFF5F5B66L
-        val defBtnBg = if (isDark) 0xFFBB86FCL else 0xFF4F46E5L
+        val defBtnBg = if (isDark) 0xFF4CAF50L else 0xFF4F46E5L
         val defBtnText = if (isDark) 0xFF121212L else 0xFFFFFFFFL
-        val defLink = if (isDark) 0xFFC4B5FDL else 0xFF3730A3L
+        val defLink = if (isDark) 0xFF86EFACL else 0xFF3730A3L
+        val defSuccess = if (isDark) 0xFF26A69AL else 0xFF0F766EL
+        val defError = if (isDark) 0xFFEF5350L else 0xFFDC2626L
 
         fun optColor(key: String, fallback: Long): Long {
             val raw = uiObj.optString(key)
@@ -134,6 +138,8 @@ class ThemeStore(context: Context) {
             buttonBackground = optColor("buttonBackground", defBtnBg),
             buttonText = optColor("buttonText", defBtnText),
             link = optColor("link", defLink),
+            success = optColor("success", defSuccess),
+            error = optColor("error", defError),
             fontFamily = uiObj.optString("fontFamily", "default").ifBlank { "default" },
             fontScale = uiObj.optDouble("fontScale", 1.0).toFloat().coerceIn(0.85f, 1.3f)
         )

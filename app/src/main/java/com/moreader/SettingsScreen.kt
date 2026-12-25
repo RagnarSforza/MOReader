@@ -246,6 +246,7 @@ fun SettingsScreen(
                         fg = fg,
                         fgSecondary = fgSecondary,
                         accent = accent,
+                        errorColor = Color(tokens.error),
                         onOpenThemePlugin = { themeId ->
                             openThemeEditor(themeId, returnTo = SettingsSection.PLUGINS)
                         },
@@ -644,6 +645,16 @@ private fun LibrarySectionContent(
 
         GroupDivider(fg)
 
+        ToggleRow(
+            title = stringResource(R.string.settings_show_reader_progress),
+            checked = settings.library.showReaderProgress,
+            enabled = settings.library.showProgress,
+            fg = fg,
+            accent = accent
+        ) { onSettingsChange(settings.copy(library = settings.library.copy(showReaderProgress = it))) }
+
+        GroupDivider(fg)
+
         Text(
             text = stringResource(R.string.settings_default_sort),
             color = fg,
@@ -747,6 +758,7 @@ private fun PluginsSectionContent(
     fg: Color,
     fgSecondary: Color,
     accent: Color,
+    errorColor: Color,
     onOpenThemePlugin: (String) -> Unit,
     onThemeImported: (ThemeTokens) -> Unit
 ) {
@@ -786,7 +798,7 @@ private fun PluginsSectionContent(
     if (importError != null && notifications.canShowErrors) {
         Text(
             text = importError.orEmpty(),
-            color = Color(0xFFEF5350),
+            color = errorColor,
             fontSize = 13.sp,
             modifier = Modifier.padding(horizontal = 4.dp)
         )

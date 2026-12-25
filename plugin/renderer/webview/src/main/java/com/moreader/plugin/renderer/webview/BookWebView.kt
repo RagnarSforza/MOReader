@@ -13,6 +13,7 @@ import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.animation.DecelerateInterpolator
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
@@ -32,6 +33,13 @@ class BookWebView(context: Context) : WebView(context) {
     private var currentChapterIndex: Int = 0
     private var isChapterLoading: Boolean = false
     private var pendingJumpToLastPage: Boolean = false
+    private var pendingStartPage: Int = 0
+    var onBottomCenterTap: (() -> Unit)? = null
+    var onPositionChanged: ((chapterIndex: Int, pageIndex: Int, totalPagesInChapter: Int) -> Unit)? = null
+    var brightnessSwipeEnabled: Boolean = false
+    var onBrightnessDragStart: (() -> Unit)? = null
+    var onBrightnessDelta: ((deltaFraction: Float) -> Unit)? = null
+    var onBrightnessDragEnd: (() -> Unit)? = null
 
     // Синхронизируется с window.__moreader
     private var currentPage: Int = 0
@@ -39,6 +47,7 @@ class BookWebView(context: Context) : WebView(context) {
 
     // Состояние плавного свайпа и анимации
     private val touchSlop: Float = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+    private val minBrightnessEdgePx: Float = 56f * resources.displayMetrics.density
     private val snapshotPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val bgPaint = Paint()
     private var pageSnapshot: Bitmap? = null
@@ -46,6 +55,8 @@ class BookWebView(context: Context) : WebView(context) {
     private var downY: Float = 0f
     private var dragOffsetX: Float = 0f
     private var isDragging: Boolean = false
+    private var isAdjustingBrightness: Boolean = false
+    private var lastBrightnessY: Float = 0f
     private var dragDirection: Int = 0 // 1 = вперёд (палец влево), -1 = назад (палец вправо)
     private var shiftedInChapter: Boolean = false
     private var activeAnimator: ValueAnimator? = null
@@ -103,10 +114,25 @@ class BookWebView(context: Context) : WebView(context) {
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 isChapterLoading = false
+                invalidate()
                 val goToLast = pendingJumpToLastPage
+                val startPage = pendingStartPage
                 pendingJumpToLastPage = false
-                evaluateJavascript("window.__moreader ? window.__moreader.init($goToLast) : '';") { result ->
+                pendingStartPage = 0
+                evaluateJavascript("window.__moreader ? window.__moreader.init($goToLast, $startPage) : '';") { result ->
                     syncPageState(result)
+                    invalidate()
+                }
+            }
+
+            override fun onReceivedError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                error: WebResourceError?
+            ) {
+                if (request?.isForMainFrame == true) {
+                    isChapterLoading = false
+                    invalidate()
                 }
             }
         }
@@ -130,6 +156,8 @@ class BookWebView(context: Context) : WebView(context) {
                 downX = event.x
                 downY = event.y
                 isDragging = false
+                isAdjustingBrightness = false
+                lastBrightnessY = event.y
                 dragDirection = 0
                 dragOffsetX = 0f
                 shiftedInChapter = false
@@ -139,17 +167,36 @@ class BookWebView(context: Context) : WebView(context) {
                 val dx = event.x - downX
                 val dy = event.y - downY
 
-                if (!isDragging && abs(dx) > touchSlop && abs(dx) > abs(dy)) {
-                    val dir = if (dx < 0) 1 else -1
-                    if (!canMove(dir)) return true
+                if (!isDragging && !isAdjustingBrightness) {
+                    val brightnessEdgeWidth = maxOf(minBrightnessEdgePx, width * 0.15f)
+                    if (brightnessSwipeEnabled &&
+                        downX <= brightnessEdgeWidth &&
+                        abs(dy) > touchSlop &&
+                        abs(dy) > abs(dx)
+                    ) {
+                        parent?.requestDisallowInterceptTouchEvent(true)
+                        isAdjustingBrightness = true
+                        lastBrightnessY = event.y
+                        onBrightnessDragStart?.invoke()
+                    } else if (abs(dx) > touchSlop && abs(dx) > abs(dy)) {
+                        val dir = if (dx < 0) 1 else -1
+                        if (!canMove(dir)) return true
 
-                    parent?.requestDisallowInterceptTouchEvent(true)
-                    isDragging = true
-                    dragDirection = dir
-                    prepareTransition(dir)
+                        parent?.requestDisallowInterceptTouchEvent(true)
+                        isDragging = true
+                        dragDirection = dir
+                        prepareTransition(dir)
+                    }
                 }
 
-                if (isDragging) {
+                if (isAdjustingBrightness) {
+                    val dragSpan = (height * 0.65f).coerceAtLeast(1f)
+                    val stepDelta = (lastBrightnessY - event.y) / dragSpan
+                    lastBrightnessY = event.y
+                    if (stepDelta != 0f) {
+                        onBrightnessDelta?.invoke(stepDelta)
+                    }
+                } else if (isDragging) {
                     val w = width.toFloat()
                     dragOffsetX = if (dragDirection == 1) {
                         dx.coerceIn(-w, 0f)
@@ -161,7 +208,10 @@ class BookWebView(context: Context) : WebView(context) {
             }
 
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                if (isDragging) {
+                if (isAdjustingBrightness) {
+                    isAdjustingBrightness = false
+                    onBrightnessDragEnd?.invoke()
+                } else if (isDragging) {
                     val threshold = width * 0.25f
                     val shouldCommit = event.actionMasked == MotionEvent.ACTION_UP && abs(dragOffsetX) >= threshold
                     finishTransition(shouldCommit)
@@ -171,9 +221,11 @@ class BookWebView(context: Context) : WebView(context) {
                     abs(event.y - downY) < touchSlop
                 ) {
                     val w = width.toFloat()
+                    val h = height.toFloat()
                     when {
                         event.x > w * 0.7f -> animateTapTurn(1)
                         event.x < w * 0.3f -> animateTapTurn(-1)
+                        event.y >= h * 0.72f -> onBottomCenterTap?.invoke()
                     }
                 }
             }
@@ -205,11 +257,17 @@ class BookWebView(context: Context) : WebView(context) {
         canvas.drawBitmap(bmp, dragOffsetX, 0f, snapshotPaint)
     }
 
-    fun openBook(doc: BookDocument, tokens: ThemeTokens, startChapter: Int = 0) {
+    fun openBook(
+        doc: BookDocument,
+        tokens: ThemeTokens,
+        startChapter: Int = 0,
+        startPage: Int = 0
+    ) {
         document = doc
         theme = tokens
         applyTheme(tokens)
-        loadChapter(startChapter)
+        val safeChapter = if (doc.chapters.isEmpty()) 0 else startChapter.coerceIn(0, doc.chapters.lastIndex)
+        loadChapter(safeChapter, jumpToLastPage = false, startPage = startPage.coerceAtLeast(0))
     }
 
     fun applyTheme(tokens: ThemeTokens) {
@@ -221,7 +279,7 @@ class BookWebView(context: Context) : WebView(context) {
         setBackgroundColor(bgColor)
     }
 
-    fun loadChapter(index: Int, jumpToLastPage: Boolean = false) {
+    fun loadChapter(index: Int, jumpToLastPage: Boolean = false, startPage: Int = 0) {
         val doc = document ?: return
         val tokens = theme ?: return
 
@@ -230,6 +288,7 @@ class BookWebView(context: Context) : WebView(context) {
         clearSnapshot()
         dragOffsetX = 0f
         isDragging = false
+        isAdjustingBrightness = false
         shiftedInChapter = false
 
         currentChapterIndex = index
@@ -237,12 +296,20 @@ class BookWebView(context: Context) : WebView(context) {
         totalPages = 1
         isChapterLoading = true
         pendingJumpToLastPage = jumpToLastPage
+        pendingStartPage = if (jumpToLastPage) 0 else startPage.coerceAtLeast(0)
 
         val chapter = doc.chapters[index]
-        val html = injectPaginationAndTheme(chapter.htmlBody, tokens, jumpToLastPage)
+        val html = injectPaginationAndTheme(chapter.htmlBody, tokens, jumpToLastPage, pendingStartPage)
         val baseUrl = "https://book.local/${chapter.id}"
 
         loadDataWithBaseURL(baseUrl, html, "text/html", "UTF-8", null)
+        // Страховка от залипания чёрного оверлея загрузки, если WebView не прислал onPageFinished
+        postDelayed({
+            if (isChapterLoading) {
+                isChapterLoading = false
+                invalidate()
+            }
+        }, 2_000L)
     }
 
     fun nextPage() {
@@ -296,6 +363,7 @@ class BookWebView(context: Context) : WebView(context) {
                     if (commit) {
                         if (shiftedInChapter) {
                             currentPage += dragDirection
+                            onPositionChanged?.invoke(currentChapterIndex, currentPage, totalPages)
                         } else {
                             loadChapter(
                                 index = currentChapterIndex + dragDirection,
@@ -326,6 +394,7 @@ class BookWebView(context: Context) : WebView(context) {
         if (parts.size == 2) {
             currentPage = parts[0].toIntOrNull() ?: currentPage
             totalPages = parts[1].toIntOrNull()?.coerceAtLeast(1) ?: totalPages
+            onPositionChanged?.invoke(currentChapterIndex, currentPage, totalPages)
         }
     }
 
@@ -345,6 +414,7 @@ class BookWebView(context: Context) : WebView(context) {
 
     override fun onDetachedFromWindow() {
         activeAnimator?.cancel()
+        isAdjustingBrightness = false
         clearSnapshot()
         super.onDetachedFromWindow()
     }
@@ -352,7 +422,8 @@ class BookWebView(context: Context) : WebView(context) {
     private fun injectPaginationAndTheme(
         rawHtml: String,
         tokens: ThemeTokens,
-        jumpToLastPage: Boolean
+        jumpToLastPage: Boolean,
+        startPage: Int
     ): String {
         val bg = tokens.background.toCssHex()
         val fg = tokens.textPrimary.toCssHex()
@@ -461,10 +532,14 @@ $themeCss
                     }
 
                     window.__moreader = {
-                        init: function(goToLast) {
+                        init: function(goToLast, startPage) {
                             if (!layout(false)) return state();
-                            if (goToLast && !userNavigated) {
-                                page = Math.max(0, totalPages - 1);
+                            if (!userNavigated) {
+                                if (goToLast) {
+                                    page = Math.max(0, totalPages - 1);
+                                } else if (typeof startPage === 'number' && startPage > 0) {
+                                    page = Math.max(0, Math.min(totalPages - 1, startPage));
+                                }
                                 applyPage();
                             }
                             return state();
@@ -487,7 +562,7 @@ $themeCss
                         if (!document.documentElement.lang && docLang) {
                             document.documentElement.lang = docLang;
                         }
-                        window.__moreader.init($jumpToLastPage);
+                        window.__moreader.init($jumpToLastPage, $startPage);
                     });
                     window.addEventListener('resize', function() {
                         layout(true);

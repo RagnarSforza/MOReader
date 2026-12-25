@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">MOReader</string>
-    <string name="library_title">Бібліотека</string>
+    <string name="library_title">Моя бібліотека</string>
     <string name="settings_appearance">Зовнішній вигляд</string>
     <string name="settings_title">Налаштування</string>
     <string name="settings_language">Мова</string>
@@ -171,4 +171,21 @@
     <string name="settings_plugins_themes">Плагіни тем</string>
     <string name="settings_plugins_other">Інші плагіни</string>
     <string name="settings_default_themes_links">Налаштування базових тем</string>
+    <string name="shelf_book_details">Детальна інформація</string>
+    <string name="shelf_book_review">Залишити відгук</string>
+    <string name="shelf_delete_confirm_title">Видалити книгу?</string>
+    <string name="shelf_delete_confirm_message">Видалити \"%1$s\" з бібліотеки та пристрою?</string>
+    <string name="shelf_book_series">Серія</string>
+    <string name="shelf_book_file">Файл</string>
+    <string name="action_close">Закрити</string>
+    <string name="action_share">Поділитися</string>
+    <string name="err_share_failed">Не вдалося поділитися файлом</string>
+    <string name="shelf_add_books">Додати книги</string>
+    <string name="shelf_imported_books">Додано книг: %1$d</string>
+    <string name="shelf_book_progress">Прогрес читання</string>
+    <string name="settings_show_reader_progress">Показувати прогрес під час читання</string>
+    <string name="theme_color_success">Успіх / завантажено</string>
+    <string name="theme_color_error">Помилка / видалення</string>
+    <string name="opds_already_in_library">Вже є в бібліотеці: %1$s</string>
+    <string name="err_book_empty_content">Книга не містить тексту для читання</string>
 </resources>

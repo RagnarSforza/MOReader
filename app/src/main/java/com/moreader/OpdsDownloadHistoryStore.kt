@@ -1,8 +1,6 @@
 package com.moreader
 
 import android.content.Context
-import android.provider.DocumentsContract
-import androidx.core.net.toUri
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -73,21 +71,8 @@ class OpdsDownloadHistoryStore(private val context: Context) {
         return existing.map { it.entryKey }.toSet()
     }
 
-    private fun recordExists(savedUri: String): Boolean {
-        return if (savedUri.startsWith("content://")) {
-            runCatching {
-                context.contentResolver.query(
-                    savedUri.toUri(),
-                    arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID),
-                    null,
-                    null,
-                    null
-                )?.use { cursor -> cursor.moveToFirst() } ?: false
-            }.getOrDefault(false)
-        } else {
-            File(savedUri).exists()
-        }
-    }
+    private fun recordExists(savedUri: String): Boolean =
+        BookDownloader.isReadableUri(context, savedUri)
 
     private fun saveAll(items: List<DownloadedOpdsRecord>) {
         val arr = JSONArray()

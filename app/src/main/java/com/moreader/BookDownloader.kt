@@ -1,8 +1,11 @@
 package com.moreader
 
+import android.content.ContentValues
 import android.content.Context
+import android.os.Build
 import android.os.Environment
 import android.provider.DocumentsContract
+import android.provider.MediaStore
 import android.util.Log
 import androidx.core.net.toUri
 import com.moreader.core.CatalogPlugin
@@ -15,14 +18,18 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.security.MessageDigest
 
 data class SavedBookResult(
     val fileName: String,
     val savedUri: String,
-    val savedToSaf: Boolean
+    val savedToSaf: Boolean,
+    val alreadyInLibrary: Boolean = false
 )
 
 object BookDownloader {
+
+    const val MEDIASTORE_SUBFOLDER = "MOReader"
 
     fun pickBestLink(entry: OpdsEntry, host: PluginHost): OpdsLink? {
         if (entry.acquisitionLinks.isEmpty()) return null
@@ -56,25 +63,69 @@ object BookDownloader {
             val fileName = buildSafeFileName(entry.title, ext)
             val mimeType = resolveMimeType(link, ext)
 
-            val savedSaf = trySaveToSaf(context, scanDirectories, fileName, mimeType, bytes)
-            val result = if (savedSaf != null) {
-                SavedBookResult(fileName = savedSaf.first, savedUri = savedSaf.second, savedToSaf = true)
-            } else {
-                val savedPublic = trySaveToConfiguredPublicDir(context, scanDirectories, fileName, bytes)
-                val target = savedPublic ?: saveToDirectory(File(context.filesDir, "downloads"), fileName, bytes)
-                SavedBookResult(
-                    fileName = target.name,
-                    savedUri = target.absolutePath,
-                    savedToSaf = false
+            // Проверяем дубль по хешу файла и контентному хешу до сохранения на диск
+            val fileHash = sha256Hex(bytes)
+            val contentHash = host.getParserForFile(fileName)?.let { parser ->
+                runCatching { parser.parse(bytes).contentHash() }.getOrNull()
+            }
+            val existing = LibraryStore(context).findDuplicate(contentHash, fileHash)
+            if (existing != null && isReadableUri(context, existing.fileUri)) {
+                return@withContext Result.success(
+                    SavedBookResult(
+                        fileName = existing.fileName,
+                        savedUri = existing.fileUri,
+                        savedToSaf = existing.fileUri.startsWith("content://"),
+                        alreadyInLibrary = true
+                    )
                 )
             }
-            Result.success(result)
+
+            Result.success(saveBookBytes(context, scanDirectories, fileName, mimeType, bytes))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
             Log.e("BookDownloader", "Failed to download '${entry.title}'", e)
             Result.failure(e)
         }
+    }
+
+    suspend fun saveBookBytes(
+        context: Context,
+        scanDirectories: List<String>,
+        fileName: String,
+        mimeType: String,
+        bytes: ByteArray
+    ): SavedBookResult = withContext(Dispatchers.IO) {
+        val savedSaf = trySaveToSaf(context, scanDirectories, fileName, mimeType, bytes)
+        if (savedSaf != null) {
+            return@withContext SavedBookResult(
+                fileName = savedSaf.first,
+                savedUri = savedSaf.second,
+                savedToSaf = true
+            )
+        }
+
+        val wantsDownloads = scanDirectories.any {
+            it.equals(Environment.DIRECTORY_DOWNLOADS, ignoreCase = true) ||
+                it.equals("Downloads", ignoreCase = true)
+        }
+        if (wantsDownloads) {
+            val savedMedia = trySaveToMediaStoreDownloads(context, fileName, mimeType, bytes)
+            if (savedMedia != null) {
+                return@withContext SavedBookResult(
+                    fileName = savedMedia.first,
+                    savedUri = savedMedia.second,
+                    savedToSaf = false
+                )
+            }
+        }
+
+        val target = saveToDirectory(File(context.filesDir, "downloads"), fileName, bytes)
+        SavedBookResult(
+            fileName = target.name,
+            savedUri = target.absolutePath,
+            savedToSaf = false
+        )
     }
 
     suspend fun readSavedBytes(context: Context, savedUri: String): ByteArray? = withContext(Dispatchers.IO) {
@@ -90,12 +141,32 @@ object BookDownloader {
     suspend fun deleteSavedFile(context: Context, savedUri: String): Boolean = withContext(Dispatchers.IO) {
         runCatching {
             if (savedUri.startsWith("content://")) {
-                DocumentsContract.deleteDocument(context.contentResolver, savedUri.toUri())
+                val uri = savedUri.toUri()
+                if (DocumentsContract.isDocumentUri(context, uri)) {
+                    DocumentsContract.deleteDocument(context.contentResolver, uri)
+                } else {
+                    context.contentResolver.delete(uri, null, null) > 0
+                }
             } else {
                 val file = File(savedUri)
                 !file.exists() || file.delete()
             }
         }.getOrDefault(false)
+    }
+
+    fun sha256Hex(bytes: ByteArray): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+
+    fun isReadableUri(context: Context, savedUri: String): Boolean {
+        return if (savedUri.startsWith("content://")) {
+            runCatching {
+                context.contentResolver.openAssetFileDescriptor(savedUri.toUri(), "r")?.use { true } ?: false
+            }.getOrDefault(false)
+        } else {
+            File(savedUri).exists()
+        }
     }
 
     private fun trySaveToSaf(
@@ -134,25 +205,45 @@ object BookDownloader {
         return null
     }
 
-    private fun trySaveToConfiguredPublicDir(
+    private fun trySaveToMediaStoreDownloads(
         context: Context,
-        scanDirectories: List<String>,
         fileName: String,
+        mimeType: String,
         bytes: ByteArray
-    ): File? {
-        if (!StorageAccessHelper.hasAllFilesAccess(context)) return null
-        val targetDir = when {
-            scanDirectories.any { it.equals("Books", ignoreCase = true) } ->
-                File(Environment.getExternalStorageDirectory(), "Books")
-            scanDirectories.any {
-                it.equals(Environment.DIRECTORY_DOWNLOADS, ignoreCase = true) ||
-                    it.equals("Downloads", ignoreCase = true)
-            } -> Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-            else -> null
-        } ?: return null
-
+    ): Pair<String, String>? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        val resolver = context.contentResolver
         return runCatching {
-            saveToDirectory(targetDir, fileName, bytes)
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+                put(
+                    MediaStore.MediaColumns.RELATIVE_PATH,
+                    "${Environment.DIRECTORY_DOWNLOADS}/$MEDIASTORE_SUBFOLDER"
+                )
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: return@runCatching null
+            try {
+                resolver.openOutputStream(uri)?.use { out ->
+                    out.write(bytes)
+                    out.flush()
+                } ?: error("Cannot open MediaStore output stream")
+                val done = ContentValues().apply {
+                    put(MediaStore.MediaColumns.IS_PENDING, 0)
+                }
+                val updated = resolver.update(uri, done, null, null)
+                if (updated <= 0) {
+                    Log.w("BookDownloader", "MediaStore IS_PENDING clear returned $updated for $uri")
+                }
+                fileName to uri.toString()
+            } catch (e: Throwable) {
+                try {
+                    resolver.delete(uri, null, null)
+                } catch (_: Throwable) {}
+                throw e
+            }
         }.getOrNull()
     }
 
@@ -161,7 +252,9 @@ object BookDownloader {
         fileName: String,
         bytes: ByteArray
     ): File {
-        dir.mkdirs()
+        if (!dir.exists()) {
+            try { dir.mkdirs() } catch (_: Throwable) {}
+        }
         var candidate = File(dir, fileName)
         if (candidate.exists()) {
             val dotIndex = fileName.indexOf('.')
@@ -194,17 +287,22 @@ object BookDownloader {
         return known.firstOrNull { path.endsWith(".$it") }
     }
 
+    fun resolveMimeTypeForFileName(fileName: String): String {
+        val lower = fileName.lowercase()
+        return when {
+            lower.endsWith(".epub") -> "application/epub+zip"
+            lower.endsWith(".fb2.zip") || lower.endsWith(".zip") -> "application/zip"
+            lower.endsWith(".fb2") -> "application/xml"
+            lower.endsWith(".pdf") -> "application/pdf"
+            lower.endsWith(".txt") -> "text/plain"
+            else -> "application/octet-stream"
+        }
+    }
+
     private fun resolveMimeType(link: OpdsLink, ext: String): String {
         val clean = link.type.substringBefore(';').trim()
         if (clean.isNotBlank() && clean.contains('/')) return clean
-        return when (ext.lowercase()) {
-            "epub" -> "application/epub+zip"
-            "fb2.zip", "zip" -> "application/zip"
-            "fb2" -> "application/xml"
-            "pdf" -> "application/pdf"
-            "txt" -> "text/plain"
-            else -> "application/octet-stream"
-        }
+        return resolveMimeTypeForFileName("book.$ext")
     }
 
     private fun buildSafeFileName(title: String, ext: String): String {

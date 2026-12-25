@@ -26,11 +26,14 @@ data class LibrarySettings(
     val scanOnStartup: Boolean = true,
     val scanDirectories: List<String> = listOf("Download", "Books"),
     val showProgress: Boolean = true,
+    val showReaderProgress: Boolean = true,
     val viewMode: LibraryViewMode = LibraryViewMode.GRID,
     val gridColumns: Int = 2,
     val defaultSort: LibrarySortBy = LibrarySortBy.DATE_ADDED,
     val opdsCatalogs: List<OpdsCatalog> = emptyList()
-)
+) {
+    val canShowReaderProgress: Boolean get() = showProgress && showReaderProgress
+}
 
 // --- 3. Уведомления ---
 data class NotificationSettings(

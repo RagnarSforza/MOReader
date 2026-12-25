@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">MOReader</string>
-    <string name="library_title">Библиотека</string>
+    <string name="library_title">Моя библиотека</string>
     <string name="settings_appearance">Внешний вид</string>
     <string name="settings_title">Настройки</string>
     <string name="settings_language">Язык</string>
@@ -171,4 +171,21 @@
     <string name="settings_plugins_themes">Плагины тем</string>
     <string name="settings_plugins_other">Другие плагины</string>
     <string name="settings_default_themes_links">Настройки дефолтных тем</string>
+    <string name="shelf_book_details">Подробная информация</string>
+    <string name="shelf_book_review">Оставить отзыв</string>
+    <string name="shelf_delete_confirm_title">Удалить книгу?</string>
+    <string name="shelf_delete_confirm_message">Удалить \"%1$s\" из библиотеки и с устройства?</string>
+    <string name="shelf_book_series">Серия</string>
+    <string name="shelf_book_file">Файл</string>
+    <string name="action_close">Закрыть</string>
+    <string name="action_share">Поделиться</string>
+    <string name="err_share_failed">Не удалось поделиться файлом</string>
+    <string name="shelf_add_books">Добавить книги</string>
+    <string name="shelf_imported_books">Добавлено книг: %1$d</string>
+    <string name="shelf_book_progress">Прогресс чтения</string>
+    <string name="settings_show_reader_progress">Показывать прогресс в режиме чтения</string>
+    <string name="theme_color_success">Успех / скачано</string>
+    <string name="theme_color_error">Ошибка / удаление</string>
+    <string name="opds_already_in_library">Уже есть в библиотеке: %1$s</string>
+    <string name="err_book_empty_content">В книге нет читаемого содержимого</string>
 </resources>

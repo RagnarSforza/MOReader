@@ -17,7 +17,8 @@ data class LibraryBook(
     val publishedDate: String? = null,
     val language: String? = null,
     val addedAt: Long,
-    val coverPath: String? = null
+    val coverPath: String? = null,
+    val fileHash: String? = null
 )
 
 data class BookMetaHint(
@@ -37,7 +38,7 @@ class LibraryStore(context: Context) {
     @Synchronized
     fun loadAll(): List<LibraryBook> {
         if (!file.exists()) return emptyList()
-        return runCatching {
+        val raw = runCatching {
             val arr = JSONArray(file.readText())
             (0 until arr.length()).mapNotNull { i ->
                 val o = arr.optJSONObject(i) ?: return@mapNotNull null
@@ -57,16 +58,53 @@ class LibraryStore(context: Context) {
                     publishedDate = o.optString("publishedDate").ifBlank { null },
                     language = o.optString("language").ifBlank { null },
                     addedAt = o.optLong("addedAt", 0L),
-                    coverPath = o.optString("coverPath").ifBlank { null }
+                    coverPath = o.optString("coverPath").ifBlank { null },
+                    fileHash = o.optString("fileHash").ifBlank { null }
                 )
             }
         }.getOrDefault(emptyList())
+        return deduplicate(raw)
+    }
+
+    @Synchronized
+    fun findDuplicate(contentHash: String?, fileHash: String?): LibraryBook? {
+        val books = loadAll()
+        if (!contentHash.isNullOrBlank()) {
+            books.firstOrNull { it.id == contentHash }?.let { return it }
+        }
+        if (!fileHash.isNullOrBlank()) {
+            books.firstOrNull { it.fileHash == fileHash }?.let { return it }
+        }
+        return null
+    }
+
+    @Synchronized
+    fun findByTitleAndAuthors(
+        title: String,
+        authors: List<String>,
+        books: List<LibraryBook> = loadAll()
+    ): LibraryBook? {
+        val normTitle = normalizeMatchText(title)
+        if (normTitle.isBlank()) return null
+        val targetAuthorTokens = extractAuthorTokens(authors)
+
+        return books.firstOrNull { book ->
+            val bookTitle = normalizeMatchText(book.title)
+            if (bookTitle != normTitle) return@firstOrNull false
+            val bookAuthorTokens = extractAuthorTokens(book.authors)
+            when {
+                targetAuthorTokens.isNotEmpty() && bookAuthorTokens.isNotEmpty() ->
+                    targetAuthorTokens.any { it in bookAuthorTokens }
+                else -> normTitle.length >= 5
+            }
+        }
     }
 
     @Synchronized
     fun saveAll(books: List<LibraryBook>) {
+        val unique = deduplicate(books)
         val arr = JSONArray()
-        books.forEach { b ->
+        unique.forEach { b ->
             arr.put(JSONObject().apply {
                 put("id", b.id)
                 put("fileUri", b.fileUri)
@@ -80,6 +118,7 @@ class LibraryStore(context: Context) {
                 if (b.language != null) put("language", b.language)
                 put("addedAt", b.addedAt)
                 if (b.coverPath != null) put("coverPath", b.coverPath)
+                if (b.fileHash != null) put("fileHash", b.fileHash)
             })
         }
         file.writeText(arr.toString(2))
@@ -88,13 +127,24 @@ class LibraryStore(context: Context) {
     @Synchronized
     fun upsert(book: LibraryBook): List<LibraryBook> {
         val current = loadAll()
-        val existing = current.firstOrNull { it.fileUri == book.fileUri || it.id == book.id }
+        val existing = current.firstOrNull {
+            it.fileUri == book.fileUri ||
+                it.id == book.id ||
+                (!book.fileHash.isNullOrBlank() && it.fileHash == book.fileHash)
+        }
         val merged = if (existing != null) {
-            book.copy(addedAt = existing.addedAt)
+            book.copy(
+                addedAt = existing.addedAt,
+                fileHash = book.fileHash ?: existing.fileHash
+            )
         } else {
             book
         }
-        val updated = current.filterNot { it.fileUri == book.fileUri || it.id == book.id } + merged
+        val updated = current.filterNot {
+            it.fileUri == book.fileUri ||
+                it.id == book.id ||
+                (!merged.fileHash.isNullOrBlank() && it.fileHash == merged.fileHash)
+        } + merged
         saveAll(updated)
         return updated
     }
@@ -133,6 +183,35 @@ class LibraryStore(context: Context) {
         }
     }
 
+    private fun deduplicate(books: List<LibraryBook>): List<LibraryBook> {
+        val seenIds = mutableSetOf<String>()
+        val seenUris = mutableSetOf<String>()
+        val seenFileHashes = mutableSetOf<String>()
+        val result = mutableListOf<LibraryBook>()
+        for (b in books) {
+            if (!seenIds.add(b.id)) continue
+            if (!seenUris.add(b.fileUri)) continue
+            val fh = b.fileHash
+            if (!fh.isNullOrBlank() && !seenFileHashes.add(fh)) continue
+            result.add(b)
+        }
+        return result
+    }
+
     private fun JSONArray.toStringList(): List<String> =
         (0 until length()).mapNotNull { idx -> optString(idx).trim().ifBlank { null } }
+
+    companion object {
+        fun normalizeMatchText(raw: String): String =
+            raw.lowercase()
+                .replace('ё', 'е')
+                .replace(Regex("[^\\p{L}\\p{N}]+"), " ")
+                .trim()
+
+        fun extractAuthorTokens(authors: List<String>): Set<String> =
+            authors
+                .flatMap { normalizeMatchText(it).split(' ') }
+                .filter { it.length >= 3 }
+                .toSet()
+    }
 }

@@ -1,6 +1,6 @@
 <resources>
     <string name="app_name" translatable="false">MOReader</string>
-    <string name="library_title">The Library</string>
+    <string name="library_title">My Library</string>
     <string name="settings_title">Settings</string>
     <string name="settings_appearance">Appearance</string>
     <string name="settings_language">Language</string>
@@ -170,4 +170,21 @@
     <string name="settings_plugins_themes">Theme plugins</string>
     <string name="settings_plugins_other">Other plugins</string>
     <string name="settings_default_themes_links">Default theme settings</string>
+    <string name="shelf_book_details">Book info</string>
+    <string name="shelf_book_review">Leave a review</string>
+    <string name="shelf_delete_confirm_title">Delete book?</string>
+    <string name="shelf_delete_confirm_message">Delete \"%1$s\" from library and storage?</string>
+    <string name="shelf_book_series">Series</string>
+    <string name="shelf_book_file">File</string>
+    <string name="action_close">Close</string>
+    <string name="action_share">Share</string>
+    <string name="err_share_failed">Could not share file</string>
+    <string name="shelf_add_books">Add books</string>
+    <string name="shelf_imported_books">Added books: %1$d</string>
+    <string name="shelf_book_progress">Reading progress</string>
+    <string name="settings_show_reader_progress">Show progress while reading</string>
+    <string name="theme_color_success">Success / downloaded</string>
+    <string name="theme_color_error">Error / destructive</string>
+    <string name="opds_already_in_library">Already in library: %1$s</string>
+    <string name="err_book_empty_content">Book contains no readable text</string>
 </resources>

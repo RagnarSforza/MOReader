@@ -31,6 +31,8 @@ class DefaultLightThemePlugin : ReaderPlugin, ThemeProvider {
             buttonBackground = 0xFF4F46E5,
             buttonText = 0xFFFFFFFF,
             link = 0xFF3730A3,
+            success = 0xFF0F766E,
+            error = 0xFFDC2626,
             fontFamily = "default",
             fontScale = 1.0f
         ),

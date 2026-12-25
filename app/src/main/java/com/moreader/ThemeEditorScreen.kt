@@ -313,6 +313,12 @@ private fun UiThemeEditorSection(
             },
             Triple(stringResource(R.string.theme_color_link), ui.link) { c: Long ->
                 onUpdate(tokens.copy(ui = ui.copy(link = c)))
+            },
+            Triple(stringResource(R.string.theme_color_success), ui.success) { c: Long ->
+                onUpdate(tokens.copy(ui = ui.copy(success = c)))
+            },
+            Triple(stringResource(R.string.theme_color_error), ui.error) { c: Long ->
+                onUpdate(tokens.copy(ui = ui.copy(error = c)))
             }
         )
 

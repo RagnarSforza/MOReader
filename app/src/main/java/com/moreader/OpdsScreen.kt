@@ -3,6 +3,7 @@ package com.moreader
 import android.annotation.SuppressLint
 import android.graphics.BitmapFactory
 import android.util.Log
+import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
@@ -31,6 +32,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
@@ -48,19 +51,33 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.DialogWindowProvider
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import com.moreader.core.CatalogPlugin
 import com.moreader.core.OpdsCatalog
 import com.moreader.core.OpdsEntry
@@ -69,14 +86,12 @@ import com.moreader.core.OpdsLink
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.net.HttpURLConnection
 import java.net.URI
 import java.util.UUID
-
-private val DOWNLOADED_COLOR = Color(0xFF66BB6A)
-private val ERROR_COLOR = Color(0xFFEF5350)
 
 @SuppressLint("LocalContextGetResourceValueCall")
 @Composable
@@ -86,6 +101,7 @@ fun OpdsScreen(ctx: PluginScreenContext) {
     val fg = Color(ctx.tokens.textPrimary)
     val fgSecondary = Color(ctx.tokens.textSecondary)
     val accent = Color(ctx.tokens.accent)
+    val errorColor = Color(ctx.tokens.error)
 
     val catalogPlugin = remember(ctx.plugin, ctx.host) {
         (ctx.plugin as? CatalogPlugin) ?: ctx.host.getCatalogPlugins().firstOrNull()
@@ -93,6 +109,7 @@ fun OpdsScreen(ctx: PluginScreenContext) {
 
     val context = LocalContext.current
     val historyStore = remember(context) { OpdsDownloadHistoryStore(context.applicationContext) }
+    val libraryStore = remember(context) { LibraryStore(context.applicationContext) }
 
     val uiStateHolder = remember(ctx.stateStore, ctx.plugin.routeId) {
         ctx.stateStore.getOrPut("state:${ctx.plugin.routeId}") {
@@ -107,7 +124,7 @@ fun OpdsScreen(ctx: PluginScreenContext) {
 
     var showCatalogDialog by remember { mutableStateOf(false) }
     var editingCatalogId by remember { mutableStateOf<String?>(null) }
-    var dialogUrl by remember { mutableStateOf("") }
+    var dialogUrl by remember { mutableStateOf(TextFieldValue("https://", TextRange("https://".length))) }
     var dialogName by remember { mutableStateOf("") }
     var dialogStatus by remember { mutableStateOf<String?>(null) }
     var dialogChecking by remember { mutableStateOf(false) }
@@ -115,10 +132,43 @@ fun OpdsScreen(ctx: PluginScreenContext) {
     var catalogToDelete by remember { mutableStateOf<OpdsCatalog?>(null) }
     var downloadedActionTarget by remember { mutableStateOf<Pair<String, OpdsEntry>?>(null) }
 
-    // Синхронизируем историю скачанных книг при каждом открытии экрана OPDS (удаляем пропавшие файлы)
-    LaunchedEffect(Unit) {
-        val existingKeys = withContext(Dispatchers.IO) { historyStore.pruneMissing() }
-        state = state.copy(downloadedEntryKeys = existingKeys)
+    // Синхронизируем историю скачанных книг и сопоставляем текущий фид с уже имеющимися на полке книгами
+    LaunchedEffect(state.currentFeed) {
+        val feed = state.currentFeed
+        val catalogRootUrl = state.navStack.firstOrNull()?.url.orEmpty()
+        val feedUrl = state.currentUrl.orEmpty()
+        val existingKeys = withContext(Dispatchers.IO) {
+            val pruned = historyStore.pruneMissing().toMutableSet()
+            if (feed != null) {
+                val libraryBooks = libraryStore.loadAll()
+                if (libraryBooks.isNotEmpty()) {
+                    feed.entries.forEachIndexed { index, entry ->
+                        if (entry.acquisitionLinks.isEmpty()) return@forEachIndexed
+                        val key = opdsEntryKey(entry, index)
+                        if (key in pruned) return@forEachIndexed
+                        val match = libraryStore.findByTitleAndAuthors(entry.title, entry.authors, libraryBooks)
+                        if (match != null && BookDownloader.isReadableUri(context, match.fileUri)) {
+                            historyStore.record(
+                                DownloadedOpdsRecord(
+                                    entryKey = key,
+                                    catalogUrl = catalogRootUrl,
+                                    feedUrl = feedUrl,
+                                    title = entry.title,
+                                    fileName = match.fileName,
+                                    savedUri = match.fileUri
+                                )
+                            )
+                            pruned.add(key)
+                        }
+                    }
+                }
+            }
+            pruned.toSet()
+        }
+        state = state.copy(
+            downloadedEntryKeys = existingKeys,
+            selectedEntryIds = state.selectedEntryIds - existingKeys
+        )
     }
 
     @SuppressLint("LocalContextGetResourceValueCall")
@@ -267,19 +317,21 @@ fun OpdsScreen(ctx: PluginScreenContext) {
                             )
                         )
                     }
-                    val [hintSeries, hintIndex] = extractSeriesHint(entry)
-                    ctx.onBookFileAdded(
-                        saved.savedUri,
-                        saved.fileName,
-                        BookMetaHint(
-                            title = entry.title.ifBlank { null },
-                            authors = entry.authors,
-                            series = hintSeries,
-                            seriesIndex = hintIndex,
-                            genres = entry.categories,
-                            publishedDate = entry.issued
+                    if (!saved.alreadyInLibrary) {
+                        val [hintSeries, hintIndex] = extractSeriesHint(entry)
+                        ctx.onBookFileAdded(
+                            saved.savedUri,
+                            saved.fileName,
+                            BookMetaHint(
+                                title = entry.title.ifBlank { null },
+                                authors = entry.authors,
+                                series = hintSeries,
+                                seriesIndex = hintIndex,
+                                genres = entry.categories,
+                                publishedDate = entry.issued
+                            )
                         )
-                    )
+                    }
                     val remainingFailures = state.failedDownloads.filterNot { it.entryKey == key }
                     state = state.copy(
                         downloadingEntryId = null,
@@ -287,7 +339,11 @@ fun OpdsScreen(ctx: PluginScreenContext) {
                         selectedEntryIds = state.selectedEntryIds - key,
                         failedDownloads = remainingFailures,
                         isFailuresExpanded = if (remainingFailures.isEmpty()) false else state.isFailuresExpanded,
-                        statusMessage = context.getString(R.string.opds_download_saved, saved.fileName)
+                        statusMessage = if (saved.alreadyInLibrary) {
+                            context.getString(R.string.opds_already_in_library, saved.fileName)
+                        } else {
+                            context.getString(R.string.opds_download_saved, saved.fileName)
+                        }
                     )
                 },
                 onFailure = { err ->
@@ -345,19 +401,21 @@ fun OpdsScreen(ctx: PluginScreenContext) {
                                 )
                             )
                         }
-                        val [hintSeries, hintIndex] = extractSeriesHint(entry)
-                        ctx.onBookFileAdded(
-                            saved.savedUri,
-                            saved.fileName,
-                            BookMetaHint(
-                                title = entry.title.ifBlank { null },
-                                authors = entry.authors,
-                                series = hintSeries,
-                                seriesIndex = hintIndex,
-                                genres = entry.categories,
-                                publishedDate = entry.issued
+                        if (!saved.alreadyInLibrary) {
+                            val [hintSeries, hintIndex] = extractSeriesHint(entry)
+                            ctx.onBookFileAdded(
+                                saved.savedUri,
+                                saved.fileName,
+                                BookMetaHint(
+                                    title = entry.title.ifBlank { null },
+                                    authors = entry.authors,
+                                    series = hintSeries,
+                                    seriesIndex = hintIndex,
+                                    genres = entry.categories,
+                                    publishedDate = entry.issued
+                                )
                             )
-                        )
+                        }
                         state = state.copy(
                             downloadedEntryKeys = state.downloadedEntryKeys + key,
                             selectedEntryIds = state.selectedEntryIds - key,
@@ -438,8 +496,28 @@ fun OpdsScreen(ctx: PluginScreenContext) {
                     )
                     return@launch
                 }
+                if (bytes.isEmpty()) {
+                    state = state.copy(
+                        downloadingEntryId = null,
+                        statusMessage = context.getString(R.string.err_empty_file)
+                    )
+                    return@launch
+                }
                 val doc = withContext(Dispatchers.IO) { parser.parse(bytes) }
-                Result.success(ShelfBook(fileName = record.fileName, document = doc))
+                if (doc.chapters.isEmpty() || doc.chapters.all { it.htmlBody.isBlank() }) {
+                    state = state.copy(
+                        downloadingEntryId = null,
+                        statusMessage = context.getString(R.string.err_book_empty_content)
+                    )
+                    return@launch
+                }
+                Result.success(
+                    ShelfBook(
+                        fileName = record.fileName,
+                        document = doc,
+                        fileUri = record.savedUri
+                    )
+                )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
@@ -575,7 +653,7 @@ fun OpdsScreen(ctx: PluginScreenContext) {
                         modifier = Modifier
                             .clickable {
                                 editingCatalogId = null
-                                dialogUrl = ""
+                                dialogUrl = TextFieldValue("https://", TextRange("https://".length))
                                 dialogName = ""
                                 dialogStatus = null
                                 dialogChecking = false
@@ -627,6 +705,7 @@ fun OpdsScreen(ctx: PluginScreenContext) {
                 fg = fg,
                 fgSecondary = fgSecondary,
                 accent = accent,
+                errorColor = errorColor,
                 onToggleExpanded = {
                     state = state.copy(isFailuresExpanded = !state.isFailuresExpanded)
                 },
@@ -682,7 +761,7 @@ fun OpdsScreen(ctx: PluginScreenContext) {
                 onOpen = { openCatalog(it) },
                 onEdit = { catalog ->
                     editingCatalogId = catalog.id
-                    dialogUrl = catalog.url
+                    dialogUrl = TextFieldValue(catalog.url, TextRange(catalog.url.length))
                     dialogName = catalog.name
                     dialogStatus = null
                     dialogChecking = false
@@ -837,12 +916,7 @@ fun OpdsScreen(ctx: PluginScreenContext) {
                                     .background(accent.copy(alpha = 0.14f))
                                     .clickable {
                                         val notDownloaded = downloadableKeysInFeed.filterNot { it in state.downloadedEntryKeys }
-                                        val nextSet = if (notDownloaded.isNotEmpty() && !notDownloaded.all { it in state.selectedEntryIds }) {
-                                            notDownloaded.toSet()
-                                        } else {
-                                            downloadableKeysInFeed.toSet()
-                                        }
-                                        state = state.copy(selectedEntryIds = nextSet)
+                                        state = state.copy(selectedEntryIds = notDownloaded.toSet())
                                     }
                                     .padding(horizontal = 10.dp, vertical = 6.dp)
                             )
@@ -889,6 +963,33 @@ fun OpdsScreen(ctx: PluginScreenContext) {
     }
 
     if (showCatalogDialog) {
+        val urlFocusRequester = remember { FocusRequester() }
+        val rawUrl = dialogUrl.text.trim()
+        val hasUrlHost = rawUrl.isNotBlank() &&
+            !rawUrl.equals("https://", ignoreCase = true) &&
+            !rawUrl.equals("http://", ignoreCase = true)
+
+        fun triggerVerify() {
+            if (dialogChecking || !hasUrlHost) return
+            dialogChecking = true
+            dialogStatus = context.getString(R.string.opds_checking)
+            scope.launch {
+                val res = probeOpdsCatalog(dialogUrl.text)
+                dialogChecking = false
+                res.onSuccess { title ->
+                    dialogVerified = true
+                    if (dialogName.isBlank()) dialogName = title
+                    dialogStatus = context.getString(R.string.opds_status_ok, title)
+                }.onFailure { err ->
+                    dialogVerified = false
+                    dialogStatus = context.getString(
+                        R.string.opds_status_error,
+                        ErrorLocalizer.format(context, err)
+                    )
+                }
+            }
+        }
+
         AlertDialog(
             onDismissRequest = { showCatalogDialog = false },
             title = {
@@ -900,17 +1001,53 @@ fun OpdsScreen(ctx: PluginScreenContext) {
                 )
             },
             text = {
+                val keyboardController = LocalSoftwareKeyboardController.current
+                val windowInfo = LocalWindowInfo.current
+                val dialogView = LocalView.current
+                LaunchedEffect(editingCatalogId) {
+                    if (editingCatalogId == null) {
+                        val dialogWindow = (dialogView.parent as? DialogWindowProvider)?.window
+                        dialogWindow?.setSoftInputMode(
+                            WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE
+                        )
+                        // Сначала ждём фокус окна диалога, иначе TextInputSession и IME игнорируют запрос
+                        snapshotFlow { windowInfo.isWindowFocused }.first { it }
+                        withFrameNanos {}
+                        urlFocusRequester.requestFocus()
+                        keyboardController?.show()
+                        if (dialogWindow != null) {
+                            WindowCompat.getInsetsController(dialogWindow, dialogView)
+                                .show(WindowInsetsCompat.Type.ime())
+                        }
+                    }
+                }
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
                         value = dialogUrl,
-                        onValueChange = {
-                            dialogUrl = it
+                        onValueChange = { incoming ->
+                            // Если пользователь вставил полный URL поверх префикса https:// — убираем дубль схемы
+                            val cleaned = incoming.text
+                                .replace(Regex("^https?://(https?://)", RegexOption.IGNORE_CASE), "$1")
+                            dialogUrl = if (cleaned != incoming.text) {
+                                TextFieldValue(cleaned, TextRange(cleaned.length))
+                            } else {
+                                incoming
+                            }
                             dialogVerified = false
                             dialogStatus = null
                         },
                         label = { Text(stringResource(R.string.opds_url_label)) },
                         singleLine = true,
-                        enabled = editingCatalogId == null
+                        enabled = editingCatalogId == null,
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Uri,
+                            autoCorrectEnabled = false,
+                            imeAction = ImeAction.Go
+                        ),
+                        keyboardActions = KeyboardActions(
+                            onGo = { triggerVerify() }
+                        ),
+                        modifier = Modifier.focusRequester(urlFocusRequester)
                     )
                     if (editingCatalogId == null) {
                         Row(
@@ -918,26 +1055,8 @@ fun OpdsScreen(ctx: PluginScreenContext) {
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             TextButton(
-                                enabled = !dialogChecking && dialogUrl.isNotBlank(),
-                                onClick = {
-                                    dialogChecking = true
-                                    dialogStatus = context.getString(R.string.opds_checking)
-                                    scope.launch {
-                                        val res = probeOpdsCatalog(dialogUrl)
-                                        dialogChecking = false
-                                        res.onSuccess { title ->
-                                            dialogVerified = true
-                                            if (dialogName.isBlank()) dialogName = title
-                                            dialogStatus = context.getString(R.string.opds_status_ok, title)
-                                        }.onFailure { err ->
-                                            dialogVerified = false
-                                            dialogStatus = context.getString(
-                                                R.string.opds_status_error,
-                                                ErrorLocalizer.format(context, err)
-                                            )
-                                        }
-                                    }
-                                }
+                                enabled = !dialogChecking && hasUrlHost,
+                                onClick = { triggerVerify() }
                             ) {
                                 Text(if (dialogChecking) "…" else stringResource(R.string.opds_check))
                             }
@@ -962,9 +1081,9 @@ fun OpdsScreen(ctx: PluginScreenContext) {
             },
             confirmButton = {
                 TextButton(
-                    enabled = dialogVerified && dialogName.isNotBlank() && dialogUrl.isNotBlank(),
+                    enabled = dialogVerified && dialogName.isNotBlank() && hasUrlHost,
                     onClick = {
-                        val normalizedUrl = dialogUrl.trim().let {
+                        val normalizedUrl = dialogUrl.text.trim().let {
                             if (it.startsWith("http://") || it.startsWith("https://")) it else "https://$it"
                         }
                         val list = ctx.settings.library.opdsCatalogs
@@ -1048,7 +1167,7 @@ fun OpdsScreen(ctx: PluginScreenContext) {
                             downloadedActionTarget = null
                             deleteDownloadedBook(targetKey)
                         }
-                    ) { Text(stringResource(R.string.action_delete), color = ERROR_COLOR) }
+                    ) { Text(stringResource(R.string.action_delete), color = errorColor) }
                     TextButton(onClick = { downloadedActionTarget = null }) {
                         Text(stringResource(R.string.action_cancel))
                     }
@@ -1126,7 +1245,7 @@ private fun OpdsBreadcrumbs(
 @Composable
 private fun BookFlagBox(
     isSelected: Boolean,
-    isDownloaded: Boolean,
+    enabled: Boolean,
     accent: Color,
     fgSecondary: Color,
     bg: Color,
@@ -1134,13 +1253,13 @@ private fun BookFlagBox(
 ) {
     val shape = RoundedCornerShape(5.dp)
     val fillColor = when {
+        !enabled -> fgSecondary.copy(alpha = 0.08f)
         isSelected -> accent
-        isDownloaded -> DOWNLOADED_COLOR
         else -> Color.Transparent
     }
     val borderColor = when {
+        !enabled -> fgSecondary.copy(alpha = 0.25f)
         isSelected -> accent
-        isDownloaded -> DOWNLOADED_COLOR
         else -> fgSecondary.copy(alpha = 0.65f)
     }
 
@@ -1152,9 +1271,9 @@ private fun BookFlagBox(
             .clip(shape)
             .background(fillColor)
             .border(1.5.dp, borderColor, shape)
-            .clickable(onClick = onClick)
+            .clickable(enabled = enabled, onClick = onClick)
     ) {
-        if (isSelected || isDownloaded) {
+        if (enabled && isSelected) {
             Text(
                 text = "✓",
                 color = bg,
@@ -1182,6 +1301,8 @@ private fun OpdsFeedList(
     onStartSelection: (String) -> Unit
 ) {
     val bg = Color(ctx.tokens.background)
+    val successColor = Color(ctx.tokens.success)
+    val errorColor = Color(ctx.tokens.error)
     val untitledLabel = stringResource(R.string.opds_untitled)
 
     if (feed.entries.isEmpty()) {
@@ -1216,6 +1337,7 @@ private fun OpdsFeedList(
             val isSelected = key in state.selectedEntryIds
             val isDownloaded = key in state.downloadedEntryKeys
             val failure = state.failedDownloads.firstOrNull { it.entryKey == key }
+            val canSelectBook = isBook && (!isDownloaded || failure != null)
             val isDownloadingThis = state.downloadingEntryId == key
             val preferredLink = remember(entry) { BookDownloader.pickBestLink(entry, ctx.host) }
             val displayTitle = entry.title.ifBlank { untitledLabel }
@@ -1229,7 +1351,7 @@ private fun OpdsFeedList(
                     .background(
                         when {
                             isSelected -> accent.copy(alpha = 0.14f)
-                            failure != null -> ERROR_COLOR.copy(alpha = 0.10f)
+                            failure != null -> errorColor.copy(alpha = 0.10f)
                             else -> fg.copy(alpha = 0.06f)
                         }
                     )
@@ -1237,8 +1359,7 @@ private fun OpdsFeedList(
                         width = 1.dp,
                         color = when {
                             isSelected -> accent
-                            failure != null -> ERROR_COLOR.copy(alpha = 0.55f)
-                            isDownloaded -> DOWNLOADED_COLOR.copy(alpha = 0.45f)
+                            failure != null -> errorColor.copy(alpha = 0.55f)
                             else -> fg.copy(alpha = 0.12f)
                         },
                         shape = shape
@@ -1247,14 +1368,14 @@ private fun OpdsFeedList(
                         enabled = !state.isBusyDownloading,
                         onClick = {
                             when {
-                                state.isSelectionMode && isBook -> onToggleFlag(key)
+                                state.isSelectionMode && canSelectBook -> onToggleFlag(key)
                                 state.isSelectionMode -> Unit
                                 isBook -> onOpenBookDetail(key, entry)
                                 navHref != null -> onNavigateFolder(navHref, displayTitle)
                             }
                         },
                         onLongClick = {
-                            if (isBook && !state.isSelectionMode) {
+                            if (canSelectBook && !state.isSelectionMode) {
                                 onStartSelection(key)
                             }
                         }
@@ -1263,13 +1384,13 @@ private fun OpdsFeedList(
             ) {
                 if (isBook) {
                     BookFlagBox(
-                        isSelected = isSelected,
-                        isDownloaded = isDownloaded,
+                        isSelected = isSelected && canSelectBook,
+                        enabled = canSelectBook && !state.isBusyDownloading,
                         accent = accent,
                         fgSecondary = fgSecondary,
                         bg = bg,
                         onClick = {
-                            if (!state.isBusyDownloading) onToggleFlag(key)
+                            if (canSelectBook && !state.isBusyDownloading) onToggleFlag(key)
                         }
                     )
                 }
@@ -1302,7 +1423,7 @@ private fun OpdsFeedList(
                         Spacer(Modifier.height(3.dp))
                         Text(
                             text = stringResource(R.string.opds_status_error, failure.reason),
-                            color = ERROR_COLOR,
+                            color = errorColor,
                             fontSize = 12.sp,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis
@@ -1330,41 +1451,70 @@ private fun OpdsFeedList(
                             modifier = Modifier.size(22.dp)
                         )
                     }
+                    isBook && isDownloaded && failure == null -> {
+                        val badgeShape = RoundedCornerShape(12.dp)
+                        Column(
+                            horizontalAlignment = Alignment.End,
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                            modifier = Modifier
+                                .clip(badgeShape)
+                                .background(successColor.copy(alpha = 0.15f))
+                                .border(1.dp, successColor.copy(alpha = 0.55f), badgeShape)
+                                .clickable(enabled = !state.isBusyDownloading && !state.isSelectionMode) {
+                                    onDownloadedBookAction(entry, key)
+                                }
+                                .padding(horizontal = 8.dp, vertical = 5.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = "✓",
+                                    color = successColor,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = stringResource(R.string.opds_downloaded),
+                                    color = successColor,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                            preferredLink?.let { link ->
+                                Text(
+                                    text = BookDownloader.formatBadge(link),
+                                    color = successColor.copy(alpha = 0.8f),
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                        }
+                    }
                     isBook && !state.isSelectionMode -> {
                         Column(
                             horizontalAlignment = Alignment.End,
                             modifier = Modifier
                                 .clip(RoundedCornerShape(6.dp))
                                 .clickable(enabled = !state.isBusyDownloading) {
-                                    if (isDownloaded && failure == null) {
-                                        onDownloadedBookAction(entry, key)
-                                    } else {
-                                        onDownloadSingle(entry, key)
-                                    }
+                                    onDownloadSingle(entry, key)
                                 }
                                 .padding(horizontal = 6.dp, vertical = 4.dp)
                         ) {
                             preferredLink?.let { link ->
                                 Text(
                                     text = BookDownloader.formatBadge(link),
-                                    color = if (isDownloaded) DOWNLOADED_COLOR else fgSecondary,
+                                    color = fgSecondary,
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.SemiBold
                                 )
                             }
                             Text(
                                 text = stringResource(
-                                    when {
-                                        failure != null -> R.string.action_retry
-                                        isDownloaded -> R.string.opds_downloaded
-                                        else -> R.string.opds_download
-                                    }
+                                    if (failure != null) R.string.action_retry else R.string.opds_download
                                 ),
-                                color = when {
-                                    failure != null -> ERROR_COLOR
-                                    isDownloaded -> DOWNLOADED_COLOR
-                                    else -> accent
-                                },
+                                color = if (failure != null) errorColor else accent,
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.SemiBold
                             )
@@ -1427,6 +1577,8 @@ private fun OpdsBookDetailView(
 ) {
     val defaultLink = remember(entry) { BookDownloader.pickBestLink(entry, ctx.host) }
     var selectedLink by remember(entryKey) { mutableStateOf(defaultLink) }
+    val successColor = Color(ctx.tokens.success)
+    val errorColor = Color(ctx.tokens.error)
     val isDownloading = state.downloadingEntryId == entryKey
     val isDownloaded = entryKey in state.downloadedEntryKeys
     val failure = state.failedDownloads.firstOrNull { it.entryKey == entryKey }
@@ -1456,7 +1608,7 @@ private fun OpdsBookDetailView(
                     modifier = Modifier
                         .weight(1f)
                         .clip(RoundedCornerShape(10.dp))
-                        .background(DOWNLOADED_COLOR)
+                        .background(successColor)
                         .clickable(enabled = !state.isBusyDownloading, onClick = onRead)
                         .padding(horizontal = 16.dp, vertical = 14.dp)
                 ) {
@@ -1471,14 +1623,14 @@ private fun OpdsBookDetailView(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
                         .clip(RoundedCornerShape(10.dp))
-                        .background(ERROR_COLOR.copy(alpha = 0.16f))
-                        .border(1.dp, ERROR_COLOR.copy(alpha = 0.6f), RoundedCornerShape(10.dp))
+                        .background(errorColor.copy(alpha = 0.16f))
+                        .border(1.dp, errorColor.copy(alpha = 0.6f), RoundedCornerShape(10.dp))
                         .clickable(enabled = !state.isBusyDownloading, onClick = onDelete)
                         .padding(horizontal = 18.dp, vertical = 14.dp)
                 ) {
                     Text(
                         text = stringResource(R.string.action_delete),
-                        color = ERROR_COLOR,
+                        color = errorColor,
                         fontSize = 15.sp,
                         fontWeight = FontWeight.SemiBold
                     )
@@ -1492,7 +1644,7 @@ private fun OpdsBookDetailView(
             }
             val buttonBg = when {
                 isDownloading -> fg.copy(alpha = 0.14f)
-                failure != null -> ERROR_COLOR
+                failure != null -> errorColor
                 else -> accent
             }
 
@@ -1552,13 +1704,13 @@ private fun OpdsBookDetailView(
         if (failure != null) {
             Text(
                 text = stringResource(R.string.opds_status_error, failure.reason),
-                color = ERROR_COLOR,
+                color = errorColor,
                 fontSize = 13.sp,
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(8.dp))
-                    .background(ERROR_COLOR.copy(alpha = 0.12f))
-                    .border(1.dp, ERROR_COLOR.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                    .background(errorColor.copy(alpha = 0.12f))
+                    .border(1.dp, errorColor.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
                     .padding(horizontal = 12.dp, vertical = 8.dp)
             )
         }
@@ -1791,6 +1943,7 @@ private fun FailedDownloadsBanner(
     fg: Color,
     fgSecondary: Color,
     accent: Color,
+    errorColor: Color,
     onToggleExpanded: () -> Unit,
     onRetryAll: () -> Unit,
     onRetrySingle: (FailedDownload) -> Unit,
@@ -1803,8 +1956,8 @@ private fun FailedDownloadsBanner(
             .fillMaxWidth()
             .padding(bottom = 8.dp)
             .clip(shape)
-            .background(ERROR_COLOR.copy(alpha = 0.12f))
-            .border(1.dp, ERROR_COLOR.copy(alpha = 0.45f), shape)
+            .background(errorColor.copy(alpha = 0.12f))
+            .border(1.dp, errorColor.copy(alpha = 0.45f), shape)
             .padding(horizontal = 12.dp, vertical = 10.dp)
     ) {
         Row(
@@ -1868,7 +2021,7 @@ private fun FailedDownloadsBanner(
 
         if (expanded) {
             HorizontalDivider(
-                color = ERROR_COLOR.copy(alpha = 0.25f),
+                color = errorColor.copy(alpha = 0.25f),
                 modifier = Modifier.padding(vertical = 8.dp)
             )
             Column(
@@ -1899,7 +2052,7 @@ private fun FailedDownloadsBanner(
                             )
                             Text(
                                 text = item.reason,
-                                color = ERROR_COLOR,
+                                color = errorColor,
                                 fontSize = 12.sp,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis

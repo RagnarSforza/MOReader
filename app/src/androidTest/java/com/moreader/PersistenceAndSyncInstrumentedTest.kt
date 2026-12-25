@@ -79,6 +79,7 @@ class PersistenceAndSyncInstrumentedTest {
                 scanOnStartup = false,
                 scanDirectories = listOf("Download", "Books", "/custom/folder"),
                 showProgress = false,
+                showReaderProgress = false,
                 viewMode = LibraryViewMode.LIST,
                 gridColumns = 5,
                 defaultSort = LibrarySortBy.AUTHOR,
@@ -294,6 +295,144 @@ class PersistenceAndSyncInstrumentedTest {
             val msg503 = ErrorLocalizer.format(localizedCtx, ReaderException(ReaderErrorCode.HTTP_ERROR, listOf("503")))
             assertTrue("Expected 503 in '$msg503'", msg503.contains("503"))
         }
+    }
+
+    @Test
+    fun readingProgressStorePersistsActiveBookPositionAndCalculatesWeightedPercent() {
+        val store = ReadingProgressStore(testContext)
+        assertNull(store.getLastActiveBookId())
+
+        store.markActive("book-1", "/books/b1.fb2")
+        assertEquals("book-1", store.getLastActiveBookId())
+
+        store.recordPosition(
+            bookId = "book-1",
+            fileUri = "/books/b1.fb2",
+            chapterIndex = 2,
+            pageIndex = 5,
+            totalPagesInChapter = 10,
+            progressPercent = 47
+        )
+        store.recordPosition(
+            bookId = "book-2",
+            fileUri = "/books/b2.fb2",
+            chapterIndex = 0,
+            pageIndex = 3,
+            totalPagesInChapter = 8,
+            progressPercent = 12
+        )
+
+        // Fresh store instance reads persisted state
+        val reloaded = ReadingProgressStore(testContext)
+        assertEquals("book-2", reloaded.getLastActiveBookId())
+        val p1 = reloaded.getForBook("book-1")
+        assertNotNull(p1)
+        assertEquals(2, p1!!.chapterIndex)
+        assertEquals(5, p1.pageIndex)
+        assertEquals(47, p1.progressPercent)
+
+        // Removing active book falls back to previous most-recently-read book
+        reloaded.removeBook("book-2")
+        assertEquals("book-1", reloaded.getLastActiveBookId())
+
+        // Weighted progress percent calculation
+        val doc = com.moreader.core.BookDocument(
+            title = "Weighted",
+            rawAuthors = emptyList(),
+            language = "en",
+            chapters = listOf(
+                com.moreader.core.BookChapter("c0", "Cover", "a".repeat(100)),
+                com.moreader.core.BookChapter("c1", "Ch 1", "b".repeat(900))
+            )
+        )
+        assertEquals(0, calculateBookProgressPercent(doc, chapterIndex = 0, pageIndex = 0, totalPagesInChapter = 1))
+        assertEquals(55, calculateBookProgressPercent(doc, chapterIndex = 1, pageIndex = 5, totalPagesInChapter = 10))
+        assertEquals(100, calculateBookProgressPercent(doc, chapterIndex = 1, pageIndex = 9, totalPagesInChapter = 10))
+    }
+
+    @Test
+    fun libraryDeduplicatesByContentHashAndFileHashAndMatchesOpdsMetadata() = runBlocking {
+        val booksDir = File(isolatedFilesDir, "dup_books").apply { mkdirs() }
+        val fb2Content = sampleFb2(
+            title = "Ёлка и дорога",
+            firstName = "Евгений",
+            lastName = "Понарошку",
+            series = "Дороги",
+            num = "1",
+            body = "Duplicate detection body text"
+        )
+        val firstFile = File(booksDir, "copy_1.fb2").apply { writeText(fb2Content) }
+        val secondFile = File(booksDir, "copy_2.fb2").apply { writeText(fb2Content) }
+        val zipCopy = File(booksDir, "copy_3.fb2.zip").apply { writeBytes(zipBytes(fb2Content)) }
+
+        val host = PluginHost().apply { loadPlugin(Fb2Plugin()) }
+        val store = LibraryStore(testContext)
+        val syncManager = LibrarySyncManager(testContext, host, store)
+
+        val result = syncManager.syncLibrary(listOf(booksDir.absolutePath))
+        // All 3 files have the same book content -> only 1 book must appear on the shelf
+        assertEquals(1, result.books.size)
+        val savedBook = result.books.first()
+        assertNotNull(savedBook.fileHash)
+
+        // Matching OPDS entry by title + author (different word order and ё/е variation)
+        val matched = store.findByTitleAndAuthors("Елка и дорога", listOf("Понарошку Евгений"))
+        assertNotNull(matched)
+        assertEquals(savedBook.id, matched!!.id)
+
+        // Non-matching author must not produce a false positive
+        val wrongAuthor = store.findByTitleAndAuthors("Елка и дорога", listOf("Иван Другой"))
+        assertNull(wrongAuthor)
+
+        // Downloading the same book again detects duplicate by hash and does not write a second file
+        val fakeCatalog = object : com.moreader.core.CatalogPlugin {
+            override suspend fun fetchFeed(url: String): com.moreader.core.OpdsFeed = error("unused")
+            override suspend fun downloadBook(url: String): ByteArray = fb2Content.toByteArray(Charsets.UTF_8)
+        }
+        val entry = com.moreader.core.OpdsEntry(
+            id = "opds:dup-1",
+            title = "Елка и дорога",
+            authors = listOf("Понарошку Евгений"),
+            summary = null,
+            navHref = null,
+            acquisitionLinks = listOf(
+                com.moreader.core.OpdsLink("https://example.org/dup.fb2", "http://opds-spec.org/acquisition", "application/fb2+xml")
+            )
+        )
+        val downloadDir = File(isolatedFilesDir, "downloads")
+        val downloadRes = BookDownloader.downloadAndSave(
+            context = testContext,
+            catalogPlugin = fakeCatalog,
+            host = host,
+            entry = entry,
+            scanDirectories = emptyList()
+        )
+        assertTrue(downloadRes.isSuccess)
+        val saved = downloadRes.getOrThrow()
+        assertTrue("Expected duplicate download to be skipped", saved.alreadyInLibrary)
+        assertEquals(savedBook.fileUri, saved.savedUri)
+        assertEquals(0, downloadDir.listFiles().orEmpty().size)
+
+        // Cleanup extra files
+        assertTrue(firstFile.exists() && secondFile.exists() && zipCopy.exists())
+    }
+
+    @Test
+    fun brightnessControllerClampsNormalizesAndFormatsPercent() {
+        assertEquals(0.75f, BrightnessController.applyDelta(0.50f, 0.25f), 0.0001f)
+        assertEquals(BrightnessController.MAX_BRIGHTNESS, BrightnessController.applyDelta(0.90f, 0.50f), 0.0001f)
+        assertEquals(BrightnessController.MIN_BRIGHTNESS, BrightnessController.applyDelta(0.10f, -0.50f), 0.0001f)
+
+        assertEquals(1, BrightnessController.toPercent(0.001f))
+        assertEquals(50, BrightnessController.toPercent(0.5f))
+        assertEquals(100, BrightnessController.toPercent(1.5f))
+
+        assertEquals(BrightnessController.MIN_BRIGHTNESS, BrightnessController.normalizeSystemBrightness(0, 255), 0.0001f)
+        assertEquals(1.0f, BrightnessController.normalizeSystemBrightness(255, 255), 0.0001f)
+        assertEquals(0.5f, BrightnessController.normalizeSystemBrightness(2048, 4096), 0.001f)
+
+        val sys = BrightnessController.readSystemBrightness(baseContext)
+        assertTrue("System brightness out of range: $sys", sys in BrightnessController.MIN_BRIGHTNESS..BrightnessController.MAX_BRIGHTNESS)
     }
 
     private fun sampleFb2(

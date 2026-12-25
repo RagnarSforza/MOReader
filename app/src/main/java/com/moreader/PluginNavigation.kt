@@ -11,8 +11,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -105,6 +107,8 @@ class PluginScreenRegistry {
     fun resolveTitleRes(menuTitleKey: String): Int? = titleResByKey[menuTitleKey]
 }
 
+val LocalActiveBookAction = compositionLocalOf<(() -> Unit)?> { null }
+
 @Composable
 fun resolvePluginMenuTitle(plugin: NavigablePlugin, registry: PluginScreenRegistry): String {
     val resId = registry.resolveTitleRes(plugin.menuTitleKey)
@@ -122,6 +126,7 @@ fun AppTopBar(
     onNavigate: (AppRoute) -> Unit,
     modifier: Modifier = Modifier,
     onBack: (() -> Unit)? = null,
+    onOpenActiveBook: (() -> Unit)? = LocalActiveBookAction.current,
     extraMenuItems: List<TopBarMenuItem> = emptyList(),
     actions: @Composable RowScope.() -> Unit = {}
 ) {
@@ -198,6 +203,21 @@ fun AppTopBar(
                         }
                     )
 
+                    DropdownMenuItem(
+                        enabled = onOpenActiveBook != null,
+                        text = {
+                            Text(
+                                text = stringResource(R.string.action_read),
+                                color = if (onOpenActiveBook != null) fg else fg.copy(alpha = 0.45f),
+                                fontWeight = FontWeight.Normal
+                            )
+                        },
+                        onClick = {
+                            menuExpanded = false
+                            onOpenActiveBook?.invoke()
+                        }
+                    )
+
                     navigablePlugins.forEach { plugin ->
                         val pluginRoute = AppRoute.Plugin(plugin.routeId)
                         val selected = currentRoute == pluginRoute
@@ -231,14 +251,21 @@ fun AppTopBar(
                         }
                     )
 
+                    if (extraMenuItems.isNotEmpty()) {
+                        HorizontalDivider(
+                            color = fg.copy(alpha = 0.14f),
+                            modifier = Modifier.padding(vertical = 4.dp)
+                        )
+                    }
+
                     extraMenuItems.forEach { item ->
                         DropdownMenuItem(
                             enabled = item.enabled,
                             text = {
                                 Text(
                                     text = item.label,
-                                    color = if (item.enabled) accent else fg.copy(alpha = 0.45f),
-                                    fontWeight = FontWeight.Medium
+                                    color = if (item.enabled) fg else fg.copy(alpha = 0.45f),
+                                    fontWeight = FontWeight.Normal
                                 )
                             },
                             onClick = {

@@ -1,18 +1,22 @@
 package com.moreader
 
 import androidx.activity.ComponentActivity
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isPopup
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
+import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTouchInput
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.moreader.core.LibrarySortBy
 import com.moreader.core.LibraryViewMode
@@ -109,7 +113,6 @@ class BookshelfFunctionalTest {
                 defaultSort = LibrarySortBy.DATE_ADDED,
                 notifications = NotificationSettings(),
                 isSyncing = false,
-                hasStorageAccess = true,
                 statusMessage = null,
                 tokens = darkTokens,
                 host = host,
@@ -117,7 +120,6 @@ class BookshelfFunctionalTest {
                 currentRoute = AppRoute.Bookshelf,
                 onBookClick = {},
                 onSyncClick = {},
-                onRequestStorageAccess = {},
                 onDismissStatus = {},
                 onNavigate = {}
             )
@@ -147,7 +149,6 @@ class BookshelfFunctionalTest {
                 defaultSort = LibrarySortBy.DATE_ADDED,
                 notifications = NotificationSettings(),
                 isSyncing = false,
-                hasStorageAccess = true,
                 statusMessage = null,
                 tokens = darkTokens,
                 host = host,
@@ -155,7 +156,6 @@ class BookshelfFunctionalTest {
                 currentRoute = AppRoute.Bookshelf,
                 onBookClick = {},
                 onSyncClick = {},
-                onRequestStorageAccess = {},
                 onDismissStatus = {},
                 onNavigate = {}
             )
@@ -183,6 +183,7 @@ class BookshelfFunctionalTest {
         }
         val res = composeRule.activity
         var syncClicked = false
+        var addBooksClicked = false
         var navigatedRoute: AppRoute? = null
 
         composeRule.setContent {
@@ -193,23 +194,26 @@ class BookshelfFunctionalTest {
                 defaultSort = LibrarySortBy.DATE_ADDED,
                 notifications = NotificationSettings(),
                 isSyncing = false,
-                hasStorageAccess = true,
                 statusMessage = null,
                 tokens = darkTokens,
                 host = host,
                 registry = registry,
                 currentRoute = AppRoute.Bookshelf,
                 onBookClick = {},
+                onAddBooksClick = { addBooksClicked = true },
                 onSyncClick = { syncClicked = true },
-                onRequestStorageAccess = {},
                 onDismissStatus = {},
                 onNavigate = { navigatedRoute = it }
             )
         }
 
-        // Open overflow menu and verify dynamic plugin entry + sync
+        // Open overflow menu and verify dynamic plugin entry + Add books + Sync
         composeRule.onNodeWithText("⋮").performClick()
         composeRule.onNodeWithText(res.getString(R.string.menu_opds)).assertIsDisplayed()
+        composeRule.onNodeWithText(res.getString(R.string.shelf_add_books)).performClick()
+        assertTrue(addBooksClicked)
+
+        composeRule.onNodeWithText("⋮").performClick()
         composeRule.onNodeWithText(res.getString(R.string.shelf_sync)).performClick()
         assertTrue(syncClicked)
 
@@ -220,10 +224,9 @@ class BookshelfFunctionalTest {
     }
 
     @Test
-    fun notificationSettingsHideAllSuppressesBannersAndBookClickWorksInGrid() {
+    fun notificationSettingsHideAllSuppressesStatusBannerAndBookClickWorksInGrid() {
         val host = PluginHost()
         val registry = PluginScreenRegistry()
-        val res = composeRule.activity
         var notifState by mutableStateOf(NotificationSettings(hideAll = true))
         var clickedBook: LibraryBook? = null
 
@@ -235,7 +238,6 @@ class BookshelfFunctionalTest {
                 defaultSort = LibrarySortBy.DATE_ADDED,
                 notifications = notifState,
                 isSyncing = false,
-                hasStorageAccess = false,
                 statusMessage = "Sync status banner",
                 tokens = darkTokens,
                 host = host,
@@ -243,24 +245,216 @@ class BookshelfFunctionalTest {
                 currentRoute = AppRoute.Bookshelf,
                 onBookClick = { clickedBook = it },
                 onSyncClick = {},
-                onRequestStorageAccess = {},
                 onDismissStatus = {},
                 onNavigate = {}
             )
         }
 
-        // When hideAll = true, neither permission banner nor status banner is displayed
-        assertEquals(0, composeRule.onAllNodesWithText(res.getString(R.string.shelf_grant_storage)).fetchSemanticsNodes().size)
+        // When hideAll = true, status banner is suppressed
         assertEquals(0, composeRule.onAllNodesWithText("Sync status banner").fetchSemanticsNodes().size)
 
-        // Re-enable notifications -> banners appear
-        notifState = NotificationSettings(hideAll = false, showPermissionPrompts = true)
+        // Re-enable notifications -> status banner appears
+        notifState = NotificationSettings(hideAll = false)
         composeRule.waitForIdle()
-        composeRule.onNodeWithText(res.getString(R.string.shelf_grant_storage)).assertIsDisplayed()
         composeRule.onNodeWithText("Sync status banner").assertIsDisplayed()
 
         // Tapping a book in 4-column grid fires onBookClick
         composeRule.onNodeWithText("Standalone Mystery").performClick()
         assertEquals("solo", clickedBook?.id)
+    }
+
+    @Test
+    fun changingSortResetsScrollToTopOfLibrary() {
+        val host = PluginHost()
+        val registry = PluginScreenRegistry()
+        val res = composeRule.activity
+
+        // 25 books: newest has title "Zzz Book 25" (shown first by DATE_ADDED),
+        // oldest has title "Aaa Book 01" (shown first by TITLE)
+        val manyBooks = (1..25).map { idx ->
+            val prefix = if (idx == 1) "Aaa" else if (idx == 25) "Zzz" else "Mid"
+            val num = idx.toString().padStart(2, '0')
+            LibraryBook(
+                id = "b$num",
+                fileUri = "/books/b$num.fb2",
+                fileName = "b$num.fb2",
+                title = "$prefix Book $num",
+                authors = listOf("Author $num"),
+                addedAt = idx * 1_000L
+            )
+        }
+
+        composeRule.setContent {
+            BookshelfScreen(
+                books = manyBooks,
+                viewMode = LibraryViewMode.LIST,
+                gridColumns = 3,
+                defaultSort = LibrarySortBy.DATE_ADDED,
+                notifications = NotificationSettings(),
+                isSyncing = false,
+                statusMessage = null,
+                tokens = darkTokens,
+                host = host,
+                registry = registry,
+                currentRoute = AppRoute.Bookshelf,
+                onBookClick = {},
+                onSyncClick = {},
+                onDismissStatus = {},
+                onNavigate = {}
+            )
+        }
+
+        // Initially newest ("Zzz Book 25") is visible at the top; "Aaa Book 01" is offscreen at the bottom
+        composeRule.onNodeWithText("Zzz Book 25").assertIsDisplayed()
+
+        // Switch sort to Title -> scroll must jump to the start so "Aaa Book 01" is displayed
+        val sortLabel = res.getString(R.string.shelf_sort_label)
+        val dateLabel = res.getString(R.string.settings_sort_date)
+        val titleLabel = res.getString(R.string.settings_sort_title)
+        composeRule.onNodeWithText("$sortLabel: $dateLabel ▾").performClick()
+        composeRule.onNode(hasText(titleLabel) and hasAnyAncestor(isPopup())).performClick()
+
+        composeRule.onNodeWithText("Aaa Book 01").assertIsDisplayed()
+    }
+
+    @Test
+    fun longPressOpensBookMenuWithExactOrderDetailsShareReadAndDelete() {
+        val host = PluginHost()
+        val registry = PluginScreenRegistry()
+        val res = composeRule.activity
+        var openedBook: LibraryBook? = null
+        var sharedBook: LibraryBook? = null
+        var deletedBook: LibraryBook? = null
+
+        composeRule.setContent {
+            BookshelfScreen(
+                books = sampleBooks(),
+                viewMode = LibraryViewMode.GRID,
+                gridColumns = 2,
+                defaultSort = LibrarySortBy.DATE_ADDED,
+                notifications = NotificationSettings(),
+                isSyncing = false,
+                statusMessage = null,
+                tokens = darkTokens,
+                host = host,
+                registry = registry,
+                currentRoute = AppRoute.Bookshelf,
+                onBookClick = { openedBook = it },
+                onBookShare = { sharedBook = it },
+                onBookDelete = { deletedBook = it },
+                onSyncClick = {},
+                onDismissStatus = {},
+                onNavigate = {}
+            )
+        }
+
+        // Long-press on book card -> verify exact menu order: Read, Book info, Leave a review (disabled), Share, Delete
+        composeRule.onNodeWithText("Chronicles Part 1").performTouchInput { longClick() }
+        val readNode = composeRule.onNodeWithText(res.getString(R.string.action_read)).assertIsDisplayed()
+        val infoNode = composeRule.onNodeWithText(res.getString(R.string.shelf_book_details)).assertIsDisplayed()
+        val reviewNode = composeRule.onNodeWithText(res.getString(R.string.shelf_book_review)).assertIsDisplayed().assertIsNotEnabled()
+        val shareNode = composeRule.onNodeWithText(res.getString(R.string.action_share)).assertIsDisplayed()
+        val deleteNode = composeRule.onNodeWithText(res.getString(R.string.action_delete)).assertIsDisplayed()
+
+        val yRead = readNode.getUnclippedBoundsInRoot().top
+        val yInfo = infoNode.getUnclippedBoundsInRoot().top
+        val yReview = reviewNode.getUnclippedBoundsInRoot().top
+        val yShare = shareNode.getUnclippedBoundsInRoot().top
+        val yDelete = deleteNode.getUnclippedBoundsInRoot().top
+        assertTrue("Menu order must be Read < Info < Review < Share < Delete",
+            yRead < yInfo && yInfo < yReview && yReview < yShare && yShare < yDelete
+        )
+        assertEquals(null, openedBook)
+
+        // Tap Read directly from menu -> opens book
+        readNode.performClick()
+        assertEquals("s1", openedBook?.id)
+
+        // Long-press -> Share -> calls onBookShare
+        composeRule.onNodeWithText("Chronicles Part 2").performTouchInput { longClick() }
+        composeRule.onNodeWithText(res.getString(R.string.action_share)).performClick()
+        assertEquals("s2", sharedBook?.id)
+
+        // Long-press -> Book info -> shows metadata
+        composeRule.onNodeWithText("Chronicles Part 1").performTouchInput { longClick() }
+        composeRule.onNodeWithText(res.getString(R.string.shelf_book_details)).performClick()
+        composeRule.onNodeWithText(res.getString(R.string.shelf_book_file)).assertIsDisplayed()
+        composeRule.onNodeWithText("c1.fb2").assertIsDisplayed()
+        composeRule.onNodeWithText(res.getString(R.string.action_close)).performClick()
+
+        // Long-press -> Delete -> confirm -> calls onBookDelete
+        composeRule.onNodeWithText("Standalone Mystery").performTouchInput { longClick() }
+        composeRule.onNodeWithText(res.getString(R.string.action_delete)).performClick()
+        composeRule.onNodeWithText(res.getString(R.string.shelf_delete_confirm_title)).assertIsDisplayed()
+        composeRule.onNodeWithText(res.getString(R.string.action_delete)).performClick()
+        assertEquals("solo", deletedBook?.id)
+    }
+
+    @Test
+    fun readMenuItemFollowsLibraryAndReadingProgressRespectsToggle() {
+        val host = PluginHost()
+        val registry = PluginScreenRegistry()
+        val res = composeRule.activity
+        var showProgressState by mutableStateOf(true)
+        var openedActiveBook = false
+
+        val progressMap = mapOf(
+            "s1" to ReadingProgress(
+                bookId = "s1",
+                fileUri = "/books/c1.fb2",
+                chapterIndex = 1,
+                pageIndex = 4,
+                totalPagesInChapter = 10,
+                progressPercent = 42,
+                updatedAt = 9_999L
+            )
+        )
+
+        composeRule.setContent {
+            CompositionLocalProvider(LocalActiveBookAction provides { openedActiveBook = true }) {
+                BookshelfScreen(
+                    books = sampleBooks(),
+                    viewMode = LibraryViewMode.LIST,
+                    gridColumns = 2,
+                    defaultSort = LibrarySortBy.DATE_ADDED,
+                    notifications = NotificationSettings(),
+                    isSyncing = false,
+                    statusMessage = null,
+                    tokens = darkTokens,
+                    host = host,
+                    registry = registry,
+                    currentRoute = AppRoute.Bookshelf,
+                    showProgress = showProgressState,
+                    readingProgress = progressMap,
+                    onBookClick = {},
+                    onSyncClick = {},
+                    onDismissStatus = {},
+                    onNavigate = {}
+                )
+            }
+        }
+
+        // Progress 42% is displayed on the book card and in BookDetailsDialog when showProgress = true
+        composeRule.onNodeWithText("42%").assertIsDisplayed()
+        composeRule.onNodeWithText("Chronicles Part 1").performTouchInput { longClick() }
+        composeRule.onNodeWithText(res.getString(R.string.shelf_book_details)).performClick()
+        composeRule.onNodeWithText(res.getString(R.string.shelf_book_progress)).assertIsDisplayed()
+        composeRule.onNodeWithText(res.getString(R.string.action_close)).performClick()
+
+        // Disabling showProgress hides percentage from bookshelf
+        showProgressState = false
+        composeRule.waitForIdle()
+        assertEquals(0, composeRule.onAllNodesWithText("42%").fetchSemanticsNodes().size)
+
+        // Overflow menu has Read right after Library and invokes active book callback
+        composeRule.onNodeWithText("⋮").performClick()
+        val yLib = composeRule.onNodeWithText(res.getString(R.string.menu_bookshelf)).getUnclippedBoundsInRoot().top
+        val readItem = composeRule.onNodeWithText(res.getString(R.string.action_read)).assertIsDisplayed()
+        val yRead = readItem.getUnclippedBoundsInRoot().top
+        val ySettings = composeRule.onNodeWithText(res.getString(R.string.settings_title)).getUnclippedBoundsInRoot().top
+        assertTrue("Expected Read between Library and Settings", yLib < yRead && yRead < ySettings)
+
+        readItem.performClick()
+        assertTrue(openedActiveBook)
     }
 }

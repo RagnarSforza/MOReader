@@ -10,6 +10,8 @@ data class UiThemeTokens(
     val buttonBackground: Long,
     val buttonText: Long,
     val link: Long,
+    val success: Long = 0xFF26A69A,
+    val error: Long = 0xFFEF5350,
     val fontFamily: String = "default", // default, sans-serif, serif, monospace
     val fontScale: Float = 1.0f         // 0.85f .. 1.30f
 )
@@ -17,12 +19,12 @@ data class UiThemeTokens(
 data class ReaderCssParams(
     val backgroundHex: String = "#121212",
     val textHex: String = "#DCDCDC",
-    val linkHex: String = "#C4B5FD",
-    val buttonBgHex: String = "#BB86FC",
+    val linkHex: String = "#86EFAC",
+    val buttonBgHex: String = "#4CAF50",
     val buttonTextHex: String = "#121212",
-    val fontFamily: String = "serif",
-    val fontSizePx: Int = 18,
-    val lineHeight: Float = 1.55f,
+    val fontFamily: String = "Roboto",
+    val fontSizePx: Int = 15,
+    val lineHeight: Float = 1.2f,
     val paddingHorizontalPx: Int = 18,
     val paddingVerticalPx: Int = 16,
     val paragraphMarginPx: Int = 10,
@@ -45,6 +47,8 @@ data class ThemeTokens(
     val accent: Long get() = ui.buttonBackground
     val buttonText: Long get() = ui.buttonText
     val link: Long get() = ui.link
+    val success: Long get() = ui.success
+    val error: Long get() = ui.error
 }
 
 interface ThemeProvider {
@@ -63,10 +67,10 @@ object ReaderCssCodec {
 :root {
     --reader-bg: ${normalizeHex(p.backgroundHex, "#121212")};
     --reader-text: ${normalizeHex(p.textHex, "#DCDCDC")};
-    --reader-link: ${normalizeHex(p.linkHex, "#C4B5FD")};
-    --reader-button-bg: ${normalizeHex(p.buttonBgHex, "#BB86FC")};
+    --reader-link: ${normalizeHex(p.linkHex, "#86EFAC")};
+    --reader-button-bg: ${normalizeHex(p.buttonBgHex, "#4CAF50")};
     --reader-button-text: ${normalizeHex(p.buttonTextHex, "#121212")};
-    --reader-font-family: ${p.fontFamily.ifBlank { "serif" }};
+    --reader-font-family: ${p.fontFamily.ifBlank { "Roboto" }};
     --reader-font-size: ${p.fontSizePx.coerceIn(10, 42)}px;
     --reader-line-height: $lineHeightStr;
     --reader-padding-h: ${p.paddingHorizontalPx.coerceIn(0, 72)}px;
@@ -166,10 +170,10 @@ button, .btn {
         val vars = linkedMapOf(
             "--reader-bg" to normalizeHex(p.backgroundHex, "#121212"),
             "--reader-text" to normalizeHex(p.textHex, "#DCDCDC"),
-            "--reader-link" to normalizeHex(p.linkHex, "#C4B5FD"),
-            "--reader-button-bg" to normalizeHex(p.buttonBgHex, "#BB86FC"),
+            "--reader-link" to normalizeHex(p.linkHex, "#86EFAC"),
+            "--reader-button-bg" to normalizeHex(p.buttonBgHex, "#4CAF50"),
             "--reader-button-text" to normalizeHex(p.buttonTextHex, "#121212"),
-            "--reader-font-family" to p.fontFamily.ifBlank { "serif" },
+            "--reader-font-family" to p.fontFamily.ifBlank { "Roboto" },
             "--reader-font-size" to "${p.fontSizePx.coerceIn(10, 42)}px",
             "--reader-line-height" to lineHeightStr,
             "--reader-padding-h" to "${p.paddingHorizontalPx.coerceIn(0, 72)}px",

@@ -158,6 +158,10 @@ class SettingsFunctionalTest {
             0,
             composeRule.onAllNodesWithText(res.getString(R.string.settings_grid_columns)).fetchSemanticsNodes().size
         )
+
+        // Show reading progress & dependent Show progress while reading toggles are displayed
+        composeRule.onNodeWithText(res.getString(R.string.settings_show_progress)).performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText(res.getString(R.string.settings_show_reader_progress)).performScrollTo().assertIsDisplayed()
     }
 
     @Test

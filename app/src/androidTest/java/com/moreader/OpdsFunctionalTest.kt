@@ -5,10 +5,14 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTextInput
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.moreader.core.AppSettings
 import com.moreader.core.CatalogPlugin
@@ -369,9 +373,17 @@ class OpdsFunctionalTest {
         waitForText(res.getString(R.string.action_read))
         assertEquals(1, plugin.downloadCalls.size)
 
-        // Return to list -> tap right-side "Downloaded" -> opens Read/Delete dialog (NOT re-download!)
+        // Return to list -> downloaded book shows right-side badge and Select all skips it (selects only remaining 2)
         composeRule.onNodeWithText("←").performClick()
         waitForText(res.getString(R.string.opds_downloaded))
+
+        composeRule.onNodeWithText(res.getString(R.string.opds_select_mode)).performClick()
+        composeRule.onNodeWithText(res.getString(R.string.opds_select_all)).performClick()
+        composeRule.onNodeWithText(res.getString(R.string.opds_download_selected, 2)).assertIsDisplayed()
+        composeRule.onNodeWithText(res.getString(R.string.opds_downloaded)).assertIsDisplayed()
+        composeRule.onNodeWithText(res.getString(R.string.action_cancel)).performClick()
+
+        // Tap right-side "Downloaded" badge -> opens Read/Delete dialog (NOT re-download!)
         composeRule.onNodeWithText(res.getString(R.string.opds_downloaded)).performClick()
 
         composeRule.onNodeWithText(res.getString(R.string.opds_downloaded_actions_title)).assertIsDisplayed()
@@ -388,5 +400,110 @@ class OpdsFunctionalTest {
         composeRule.onNodeWithText(res.getString(R.string.action_delete)).performClick()
         composeRule.waitUntil(5_000L) { removedUri != null }
         assertTrue(removedUri!!.isNotBlank())
+    }
+
+    @Test
+    fun addCatalogDialogPrefillsHttpsFocusesUrlAndDeduplicatesPastedScheme() {
+        val [plugin, host, settings] = createFixture()
+        val stateStore = PluginStateStore()
+        val res = composeRule.activity
+
+        composeRule.setContent {
+            OpdsScreen(
+                PluginScreenContext(
+                    host = host,
+                    plugin = plugin,
+                    registry = PluginScreenRegistry(),
+                    settings = settings,
+                    tokens = darkTokens,
+                    stateStore = stateStore,
+                    currentRoute = AppRoute.Plugin("opds"),
+                    onSettingsChange = {},
+                    onNavigate = {},
+                    onBackToShelf = {},
+                    onOpenBook = {},
+                    onBookFileAdded = { _, _, _ -> },
+                    onBookFileRemoved = {}
+                )
+            )
+        }
+
+        // Open "+ Add" dialog
+        composeRule.onNodeWithText(res.getString(R.string.settings_add_plus)).performClick()
+        composeRule.waitUntil(3_000L) {
+            runCatching {
+                composeRule.onNodeWithText("https://").assertIsFocused()
+                true
+            }.getOrDefault(false)
+        }
+        val urlField = composeRule.onNodeWithText("https://").assertIsDisplayed()
+        urlField.assertIsFocused()
+
+        // Verify button stays disabled while only "https://" is present
+        composeRule.onNodeWithText(res.getString(R.string.opds_check)).assertIsNotEnabled()
+
+        // Pasting a full URL after https:// deduplicates the scheme and enables Verify
+        urlField.performTextInput("https://example.org/opds")
+        composeRule.onNodeWithText("https://example.org/opds").assertIsDisplayed()
+        composeRule.onNodeWithText(res.getString(R.string.opds_check)).assertIsEnabled()
+    }
+
+    @Test
+    fun preExistingLibraryBookIsAutomaticallyMarkedDownloadedInOpdsFeed() {
+        val [plugin, host, settings] = createFixture()
+        val stateStore = PluginStateStore()
+        val res = composeRule.activity
+        val appCtx = res.applicationContext
+        val libraryStore = LibraryStore(appCtx)
+        val externalFile = File(appCtx.filesDir, "${testPrefix}_external_book1.fb2").apply {
+            writeBytes(buildFb2Bytes("Series Book 1"))
+        }
+        val externalBook = LibraryBook(
+            id = "${testPrefix}_ext_hash_1",
+            fileUri = externalFile.absolutePath,
+            fileName = externalFile.name,
+            title = "Series Book 1",
+            authors = listOf("Tester John"),
+            addedAt = System.currentTimeMillis(),
+            fileHash = BookDownloader.sha256Hex(externalFile.readBytes())
+        )
+        libraryStore.upsert(externalBook)
+
+        try {
+            composeRule.setContent {
+                OpdsScreen(
+                    PluginScreenContext(
+                        host = host,
+                        plugin = plugin,
+                        registry = PluginScreenRegistry(),
+                        settings = settings,
+                        tokens = darkTokens,
+                        stateStore = stateStore,
+                        currentRoute = AppRoute.Plugin("opds"),
+                        onSettingsChange = {},
+                        onNavigate = {},
+                        onBackToShelf = {},
+                        onOpenBook = {},
+                        onBookFileAdded = { _, _, _ -> },
+                        onBookFileRemoved = {}
+                    )
+                )
+            }
+
+            composeRule.onNodeWithText("Test Catalog").performClick()
+            waitForText("Authors Folder")
+            composeRule.onNodeWithText("Authors Folder").performClick()
+            waitForText("Epic Series")
+            composeRule.onNodeWithText("Epic Series").performClick()
+            waitForText("Series Book 1")
+
+            // Series Book 1 was never downloaded through OPDS, yet is recognized from LibraryStore
+            waitForText(res.getString(R.string.opds_downloaded))
+            composeRule.onNodeWithText(res.getString(R.string.opds_downloaded)).assertIsDisplayed()
+            assertEquals(0, plugin.downloadCalls.size)
+        } finally {
+            libraryStore.removeByUri(externalFile.absolutePath)
+            externalFile.delete()
+        }
     }
 }

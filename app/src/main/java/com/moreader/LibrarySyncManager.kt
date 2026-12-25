@@ -1,9 +1,12 @@
 package com.moreader
 
+import android.content.ContentUris
 import android.content.Context
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
 import android.provider.DocumentsContract
+import android.provider.MediaStore
 import android.util.Log
 import androidx.core.net.toUri
 import com.moreader.core.PluginHost
@@ -40,13 +43,18 @@ class LibrarySyncManager(
 
     fun ensureDefaultFoldersExist() {
         try {
-            File(Environment.getExternalStorageDirectory(), "Books").mkdirs()
+            val extBooks = context.getExternalFilesDir("Books")
+            if (extBooks != null && !extBooks.exists()) {
+                val created = extBooks.mkdirs()
+                if (!created) Log.d("LibrarySyncManager", "External app Books dir not created")
+            }
         } catch (_: Throwable) {}
         try {
-            context.getExternalFilesDir("Books")?.mkdirs()
-        } catch (_: Throwable) {}
-        try {
-            File(context.filesDir, "Books").mkdirs()
+            val internalBooks = File(context.filesDir, "Books")
+            if (!internalBooks.exists()) {
+                val created = internalBooks.mkdirs()
+                if (!created) Log.d("LibrarySyncManager", "Internal Books dir not created")
+            }
         } catch (_: Throwable) {}
     }
 
@@ -55,8 +63,8 @@ class LibrarySyncManager(
     }
 
     /**
-     * Пересобирает полку по папкам из настроек:
-     * - существующие найденные файлы не трогает (сохраняются addedAt и метаданные),
+     * Пересобирает полку по папкам из настроек (Scoped Storage + SAF + MediaStore.Downloads):
+     * - существующие найденные файлы и доступные вручную импортированные content://-книги не трогает,
      * - ненайденные удаляет,
      * - новые парсит доступными парсерами из PluginHost и добавляет постепенно,
      *   вызывая [onProgress] по мере добавления каждого тайтла.
@@ -69,7 +77,10 @@ class LibrarySyncManager(
         val discovered = discoverSupportedFiles(scanDirectories)
         val foundUris = discovered.map { it.uri }.toSet()
 
-        val kept = existing.filter { it.fileUri in foundUris }
+        val kept = existing.filter { book ->
+            book.fileUri in foundUris ||
+                (book.fileUri.startsWith("content://") && BookDownloader.isReadableUri(context, book.fileUri))
+        }
         val removedCount = existing.size - kept.size
 
         val currentBooks = kept.toMutableList()
@@ -80,13 +91,16 @@ class LibrarySyncManager(
 
         val keptUris = kept.map { it.fileUri }.toSet()
         val keptIds = kept.map { it.id }.toMutableSet()
+        val keptFileHashes = kept.mapNotNull { it.fileHash }.toMutableSet()
         var addedCount = 0
 
         for (file in discovered) {
             if (file.uri in keptUris) continue
             val parsed = parseBookFromUri(file.uri, file.fileName, metaHint = null) ?: continue
             if (parsed.id in keptIds) continue
+            if (!parsed.fileHash.isNullOrBlank() && parsed.fileHash in keptFileHashes) continue
             keptIds.add(parsed.id)
+            parsed.fileHash?.let { keptFileHashes.add(it) }
             currentBooks.add(parsed)
             addedCount++
 
@@ -118,6 +132,7 @@ class LibrarySyncManager(
         return try {
             val bytes = BookDownloader.readSavedBytes(context, fileUri) ?: return null
             if (bytes.isEmpty()) return null
+            val fileHash = BookDownloader.sha256Hex(bytes)
             val doc = parser.parse(bytes)
             val id = doc.contentHash()
             val coverPath = doc.coverId?.let { doc.resources[it]?.bytes }?.let { store.saveCover(id, it) }
@@ -143,7 +158,8 @@ class LibrarySyncManager(
                 publishedDate = publishedDate,
                 language = doc.language,
                 addedAt = System.currentTimeMillis(),
-                coverPath = coverPath
+                coverPath = coverPath,
+                fileHash = fileHash
             )
         } catch (e: CancellationException) {
             throw e
@@ -164,6 +180,11 @@ class LibrarySyncManager(
                 val treeUri = runCatching { dir.toUri() }.getOrNull() ?: continue
                 scanSafTree(treeUri, result)
             } else {
+                if (dir.equals(Environment.DIRECTORY_DOWNLOADS, ignoreCase = true) ||
+                    dir.equals("Downloads", ignoreCase = true)
+                ) {
+                    scanMediaStoreDownloads(result)
+                }
                 resolveLocalDirectories(dir).forEach { localDir ->
                     scanLocalDirectory(localDir, result, depth = 0)
                 }
@@ -172,23 +193,51 @@ class LibrarySyncManager(
         return result.values.toList()
     }
 
+    private fun scanMediaStoreDownloads(out: MutableMap<String, DiscoveredFile>) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        val projection = arrayOf(
+            MediaStore.MediaColumns._ID,
+            MediaStore.MediaColumns.DISPLAY_NAME
+        )
+        runCatching {
+            context.contentResolver.query(
+                MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                projection,
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                val idCol = cursor.getColumnIndex(MediaStore.MediaColumns._ID)
+                val nameCol = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+                if (idCol < 0 || nameCol < 0) return@use
+                while (cursor.moveToNext()) {
+                    val id = cursor.getLong(idCol)
+                    val name = cursor.getString(nameCol) ?: continue
+                    if (host.getParserForFile(name) != null) {
+                        val contentUri = ContentUris.withAppendedId(
+                            MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                            id
+                        ).toString()
+                        out.putIfAbsent(contentUri, DiscoveredFile(uri = contentUri, fileName = name))
+                    }
+                }
+            }
+        }.onFailure { err ->
+            Log.w("LibrarySyncManager", "MediaStore.Downloads scan failed: ${err.message}")
+        }
+    }
+
     private fun resolveLocalDirectories(dirSpec: String): List<File> {
         val candidates = mutableListOf<File>()
         when {
             dirSpec.equals(Environment.DIRECTORY_DOWNLOADS, ignoreCase = true) ||
                 dirSpec.equals("Downloads", ignoreCase = true) -> {
                 runCatching {
-                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-                }.getOrNull()?.let { candidates.add(it) }
-                runCatching {
                     context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
                 }.getOrNull()?.let { candidates.add(it) }
                 candidates.add(File(context.filesDir, "downloads"))
             }
             dirSpec.equals("Books", ignoreCase = true) -> {
-                runCatching {
-                    File(Environment.getExternalStorageDirectory(), "Books")
-                }.getOrNull()?.let { candidates.add(it) }
                 runCatching {
                     context.getExternalFilesDir("Books")
                 }.getOrNull()?.let { candidates.add(it) }
@@ -200,9 +249,6 @@ class LibrarySyncManager(
                     candidates.add(direct)
                 } else {
                     candidates.add(File(context.filesDir, dirSpec))
-                    runCatching {
-                        File(Environment.getExternalStorageDirectory(), dirSpec)
-                    }.getOrNull()?.let { candidates.add(it) }
                 }
             }
         }

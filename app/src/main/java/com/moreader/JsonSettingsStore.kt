@@ -52,6 +52,7 @@ class JsonSettingsStore(context: Context) : SettingsStore {
             put("scanOnStartup", s.library.scanOnStartup)
             put("scanDirectories", JSONArray(s.library.scanDirectories))
             put("showProgress", s.library.showProgress)
+            put("showReaderProgress", s.library.showReaderProgress)
             put("viewMode", s.library.viewMode.name)
             put("gridColumns", s.library.gridColumns.coerceIn(2, 5))
             put("defaultSort", s.library.defaultSort.name)
@@ -110,6 +111,7 @@ class JsonSettingsStore(context: Context) : SettingsStore {
                     .distinct()
             } ?: defL.scanDirectories,
             showProgress = lObj.optBoolean("showProgress", defL.showProgress),
+            showReaderProgress = lObj.optBoolean("showReaderProgress", defL.showReaderProgress),
             viewMode = runCatching { LibraryViewMode.valueOf(lObj.optString("viewMode")) }.getOrDefault(defL.viewMode),
             gridColumns = lObj.optInt("gridColumns", defL.gridColumns).coerceIn(2, 5),
             defaultSort = runCatching { LibrarySortBy.valueOf(lObj.optString("defaultSort")) }.getOrDefault(defL.defaultSort),

@@ -1,10 +1,13 @@
 package com.moreader
 
 import android.graphics.BitmapFactory
+import android.util.LruCache
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -16,20 +19,27 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -38,6 +48,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.stringResource
@@ -52,11 +63,15 @@ import com.moreader.core.LibraryViewMode
 import com.moreader.core.NotificationSettings
 import com.moreader.core.PluginHost
 import com.moreader.core.ThemeTokens
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.File
 
 data class ShelfBook(
     val fileName: String,
-    val document: BookDocument
+    val document: BookDocument,
+    val bookId: String = document.contentHash(),
+    val fileUri: String = ""
 )
 
 @Composable
@@ -67,15 +82,18 @@ fun BookshelfScreen(
     defaultSort: LibrarySortBy,
     notifications: NotificationSettings,
     isSyncing: Boolean,
-    hasStorageAccess: Boolean,
     statusMessage: String?,
     tokens: ThemeTokens,
     host: PluginHost,
     registry: PluginScreenRegistry,
     currentRoute: AppRoute,
+    showProgress: Boolean = true,
+    readingProgress: Map<String, ReadingProgress> = emptyMap(),
     onBookClick: (LibraryBook) -> Unit,
+    onBookShare: (LibraryBook) -> Unit = {},
+    onBookDelete: (LibraryBook) -> Unit = {},
+    onAddBooksClick: () -> Unit = {},
     onSyncClick: () -> Unit,
-    onRequestStorageAccess: () -> Unit,
     onDismissStatus: () -> Unit,
     onNavigate: (AppRoute) -> Unit
 ) {
@@ -83,11 +101,21 @@ fun BookshelfScreen(
     val textSecondary = Color(tokens.textSecondary)
     val surface = Color(tokens.surface)
     val accent = Color(tokens.accent)
+    val errorColor = Color(tokens.error)
 
     var selectedSort by remember(defaultSort) { mutableStateOf(defaultSort) }
     var filterAuthor by remember { mutableStateOf<String?>(null) }
     var filterSeries by remember { mutableStateOf<String?>(null) }
     var filterGenre by remember { mutableStateOf<String?>(null) }
+    var detailsBook by remember { mutableStateOf<LibraryBook?>(null) }
+    var deleteCandidate by remember { mutableStateOf<LibraryBook?>(null) }
+    val listState = rememberLazyListState()
+    val gridState = rememberLazyGridState()
+
+    LaunchedEffect(selectedSort, filterAuthor, filterSeries, filterGenre) {
+        listState.scrollToItem(0)
+        gridState.scrollToItem(0)
+    }
 
     val availableAuthors = remember(books) {
         books.flatMap { it.authors }.map { it.trim() }.filter { it.isNotEmpty() }.distinct().sorted()
@@ -148,6 +176,7 @@ fun BookshelfScreen(
     }
 
     val syncLabel = stringResource(if (isSyncing) R.string.shelf_syncing else R.string.shelf_sync)
+    val addBooksLabel = stringResource(R.string.shelf_add_books)
     val hasActiveFilter = filterAuthor != null || filterSeries != null || filterGenre != null
 
     Column(
@@ -164,6 +193,11 @@ fun BookshelfScreen(
             onNavigate = onNavigate,
             extraMenuItems = listOf(
                 TopBarMenuItem(
+                    label = addBooksLabel,
+                    enabled = !isSyncing,
+                    onClick = onAddBooksClick
+                ),
+                TopBarMenuItem(
                     label = syncLabel,
                     enabled = !isSyncing,
                     onClick = onSyncClick
@@ -179,38 +213,6 @@ fun BookshelfScreen(
                     .fillMaxWidth()
                     .padding(bottom = 8.dp)
             )
-        }
-
-        if (!hasStorageAccess && notifications.canShowPermissions) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 8.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(accent.copy(alpha = 0.14f))
-                    .border(1.dp, accent.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
-                    .padding(horizontal = 12.dp, vertical = 10.dp)
-            ) {
-                Text(
-                    text = stringResource(R.string.shelf_storage_permission_hint),
-                    color = textPrimary,
-                    fontSize = 13.sp,
-                    modifier = Modifier.weight(1f).padding(end = 10.dp)
-                )
-                Text(
-                    text = stringResource(R.string.shelf_grant_storage),
-                    color = accent,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(accent.copy(alpha = 0.16f))
-                        .clickable(onClick = onRequestStorageAccess)
-                        .padding(horizontal = 10.dp, vertical = 6.dp)
-                )
-            }
         }
 
         if (!notifications.hideAll) {
@@ -288,18 +290,31 @@ fun BookshelfScreen(
                         textAlign = TextAlign.Center
                     )
                     Spacer(Modifier.height(16.dp))
-                    Text(
-                        text = syncLabel,
-                        color = accent,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(accent.copy(alpha = 0.15f))
-                            .border(1.dp, accent.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
-                            .clickable(enabled = !isSyncing, onClick = onSyncClick)
-                            .padding(horizontal = 16.dp, vertical = 10.dp)
-                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            text = addBooksLabel,
+                            color = Color(tokens.buttonText),
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(accent)
+                                .clickable(enabled = !isSyncing, onClick = onAddBooksClick)
+                                .padding(horizontal = 16.dp, vertical = 10.dp)
+                        )
+                        Text(
+                            text = syncLabel,
+                            color = accent,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(accent.copy(alpha = 0.15f))
+                                .border(1.dp, accent.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                                .clickable(enabled = !isSyncing, onClick = onSyncClick)
+                                .padding(horizontal = 16.dp, vertical = 10.dp)
+                        )
+                    }
                 }
             }
             filteredAndSorted.isEmpty() -> {
@@ -319,17 +334,25 @@ fun BookshelfScreen(
             }
             viewMode == LibraryViewMode.LIST -> {
                 LazyColumn(
+                    state = listState,
                     contentPadding = PaddingValues(top = 4.dp, bottom = 24.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.fillMaxSize()
                 ) {
                     items(filteredAndSorted, key = { it.fileUri }) { item ->
+                        val progress = if (showProgress) readingProgress[item.id] else null
                         BookListRow(
                             item = item,
+                            progressPercent = progress?.progressPercent,
                             textPrimary = textPrimary,
                             textSecondary = textSecondary,
+                            surface = surface,
                             accent = accent,
-                            onClick = { onBookClick(item) }
+                            errorColor = errorColor,
+                            onClick = { onBookClick(item) },
+                            onShowDetails = { detailsBook = item },
+                            onShare = { onBookShare(item) },
+                            onRequestDelete = { deleteCandidate = item }
                         )
                     }
                 }
@@ -343,6 +366,7 @@ fun BookshelfScreen(
                 }
                 val vGap = if (cols >= 4) 12.dp else 18.dp
                 LazyVerticalGrid(
+                    state = gridState,
                     columns = GridCells.Fixed(cols),
                     contentPadding = PaddingValues(top = 4.dp, bottom = 24.dp),
                     horizontalArrangement = Arrangement.spacedBy(hGap),
@@ -350,18 +374,82 @@ fun BookshelfScreen(
                     modifier = Modifier.fillMaxSize()
                 ) {
                     items(filteredAndSorted, key = { it.fileUri }) { item ->
+                        val progress = if (showProgress) readingProgress[item.id] else null
                         BookCard(
                             item = item,
                             compact = cols >= 4,
+                            progressPercent = progress?.progressPercent,
                             textPrimary = textPrimary,
                             textSecondary = textSecondary,
+                            surface = surface,
                             accent = accent,
-                            onClick = { onBookClick(item) }
+                            errorColor = errorColor,
+                            onClick = { onBookClick(item) },
+                            onShowDetails = { detailsBook = item },
+                            onShare = { onBookShare(item) },
+                            onRequestDelete = { deleteCandidate = item }
                         )
                     }
                 }
             }
         }
+    }
+
+    detailsBook?.let { book ->
+        val progress = if (showProgress) readingProgress[book.id] else null
+        BookDetailsDialog(
+            book = book,
+            progressPercent = progress?.progressPercent,
+            surface = surface,
+            textPrimary = textPrimary,
+            textSecondary = textSecondary,
+            accent = accent,
+            onRead = {
+                detailsBook = null
+                onBookClick(book)
+            },
+            onDismiss = { detailsBook = null }
+        )
+    }
+
+    deleteCandidate?.let { book ->
+        AlertDialog(
+            onDismissRequest = { deleteCandidate = null },
+            containerColor = surface,
+            titleContentColor = textPrimary,
+            textContentColor = textPrimary,
+            title = { Text(stringResource(R.string.shelf_delete_confirm_title), color = textPrimary) },
+            text = {
+                Text(
+                    text = stringResource(
+                        R.string.shelf_delete_confirm_message,
+                        book.title.ifBlank { book.fileName }
+                    ),
+                    color = textSecondary
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        deleteCandidate = null
+                        onBookDelete(book)
+                    }
+                ) {
+                    Text(
+                        text = stringResource(R.string.action_delete),
+                        color = errorColor
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteCandidate = null }) {
+                    Text(
+                        text = stringResource(R.string.action_cancel),
+                        color = textSecondary
+                    )
+                }
+            }
+        )
     }
 }
 
@@ -574,30 +662,35 @@ private fun FilterPill(
     )
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun BookCard(
     item: LibraryBook,
     compact: Boolean,
+    progressPercent: Int?,
     textPrimary: Color,
     textSecondary: Color,
+    surface: Color,
     accent: Color,
-    onClick: () -> Unit
+    errorColor: Color,
+    onClick: () -> Unit,
+    onShowDetails: () -> Unit,
+    onShare: () -> Unit,
+    onRequestDelete: () -> Unit
 ) {
-    val coverBitmap = remember(item.coverPath) {
-        item.coverPath?.let { path ->
-            runCatching {
-                val f = File(path)
-                if (f.exists()) BitmapFactory.decodeFile(path)?.asImageBitmap() else null
-            }.getOrNull()
-        }
-    }
+    var menuExpanded by remember { mutableStateOf(false) }
+    val coverBitmap = rememberCoverBitmap(item.coverPath, maxDimPx = if (compact) 220 else 360)
 
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(8.dp))
-            .clickable(onClick = onClick)
-    ) {
+    Box(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .combinedClickable(
+                    onClick = onClick,
+                    onLongClick = { menuExpanded = true }
+                )
+        ) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -660,37 +753,79 @@ private fun BookCard(
                 overflow = TextOverflow.Ellipsis
             )
         }
+
+        if (progressPercent != null) {
+            Spacer(modifier = Modifier.height(if (compact) 3.dp else 4.dp))
+            BookProgressIndicator(
+                percent = progressPercent,
+                compact = compact,
+                textPrimary = textPrimary,
+                accent = accent
+            )
+        }
+        }
+
+        BookContextMenu(
+            expanded = menuExpanded,
+            surface = surface,
+            textPrimary = textPrimary,
+            textSecondary = textSecondary,
+            accent = accent,
+            errorColor = errorColor,
+            onDismiss = { menuExpanded = false },
+            onRead = {
+                menuExpanded = false
+                onClick()
+            },
+            onShowDetails = {
+                menuExpanded = false
+                onShowDetails()
+            },
+            onShare = {
+                menuExpanded = false
+                onShare()
+            },
+            onRequestDelete = {
+                menuExpanded = false
+                onRequestDelete()
+            }
+        )
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun BookListRow(
     item: LibraryBook,
+    progressPercent: Int?,
     textPrimary: Color,
     textSecondary: Color,
+    surface: Color,
     accent: Color,
-    onClick: () -> Unit
+    errorColor: Color,
+    onClick: () -> Unit,
+    onShowDetails: () -> Unit,
+    onShare: () -> Unit,
+    onRequestDelete: () -> Unit
 ) {
-    val coverBitmap = remember(item.coverPath) {
-        item.coverPath?.let { path ->
-            runCatching {
-                val f = File(path)
-                if (f.exists()) BitmapFactory.decodeFile(path)?.asImageBitmap() else null
-            }.getOrNull()
-        }
-    }
+    var menuExpanded by remember { mutableStateOf(false) }
+    val coverBitmap = rememberCoverBitmap(item.coverPath, maxDimPx = 180)
     val shape = RoundedCornerShape(8.dp)
 
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .background(textPrimary.copy(alpha = 0.06f))
-            .border(1.dp, textPrimary.copy(alpha = 0.12f), shape)
-            .clickable(onClick = onClick)
-            .padding(10.dp)
-    ) {
+    Box(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(shape)
+                .background(textPrimary.copy(alpha = 0.06f))
+                .border(1.dp, textPrimary.copy(alpha = 0.12f), shape)
+                .combinedClickable(
+                    onClick = onClick,
+                    onLongClick = { menuExpanded = true }
+                )
+                .padding(10.dp)
+        ) {
         Box(
             contentAlignment = Alignment.Center,
             modifier = Modifier
@@ -752,7 +887,289 @@ private fun BookListRow(
                     overflow = TextOverflow.Ellipsis
                 )
             }
+            if (progressPercent != null) {
+                Spacer(Modifier.height(4.dp))
+                BookProgressIndicator(
+                    percent = progressPercent,
+                    compact = false,
+                    textPrimary = textPrimary,
+                    accent = accent
+                )
+            }
         }
+        }
+
+        BookContextMenu(
+            expanded = menuExpanded,
+            surface = surface,
+            textPrimary = textPrimary,
+            textSecondary = textSecondary,
+            accent = accent,
+            errorColor = errorColor,
+            onDismiss = { menuExpanded = false },
+            onRead = {
+                menuExpanded = false
+                onClick()
+            },
+            onShowDetails = {
+                menuExpanded = false
+                onShowDetails()
+            },
+            onShare = {
+                menuExpanded = false
+                onShare()
+            },
+            onRequestDelete = {
+                menuExpanded = false
+                onRequestDelete()
+            }
+        )
+    }
+}
+
+@Composable
+private fun BookContextMenu(
+    expanded: Boolean,
+    surface: Color,
+    textPrimary: Color,
+    textSecondary: Color,
+    accent: Color,
+    errorColor: Color,
+    onDismiss: () -> Unit,
+    onRead: () -> Unit,
+    onShowDetails: () -> Unit,
+    onShare: () -> Unit,
+    onRequestDelete: () -> Unit
+) {
+    DropdownMenu(
+        expanded = expanded,
+        onDismissRequest = onDismiss,
+        modifier = Modifier.background(surface)
+    ) {
+        DropdownMenuItem(
+            text = {
+                Text(
+                    text = stringResource(R.string.action_read),
+                    color = accent,
+                    fontWeight = FontWeight.Medium
+                )
+            },
+            onClick = onRead
+        )
+        DropdownMenuItem(
+            text = {
+                Text(
+                    text = stringResource(R.string.shelf_book_details),
+                    color = textPrimary
+                )
+            },
+            onClick = onShowDetails
+        )
+        DropdownMenuItem(
+            enabled = false,
+            text = {
+                Text(
+                    text = stringResource(R.string.shelf_book_review),
+                    color = textSecondary.copy(alpha = 0.45f)
+                )
+            },
+            onClick = {}
+        )
+        DropdownMenuItem(
+            text = {
+                Text(
+                    text = stringResource(R.string.action_share),
+                    color = textPrimary
+                )
+            },
+            onClick = onShare
+        )
+        DropdownMenuItem(
+            text = {
+                Text(
+                    text = stringResource(R.string.action_delete),
+                    color = errorColor
+                )
+            },
+            onClick = onRequestDelete
+        )
+    }
+}
+
+@Composable
+private fun BookDetailsDialog(
+    book: LibraryBook,
+    progressPercent: Int?,
+    surface: Color,
+    textPrimary: Color,
+    textSecondary: Color,
+    accent: Color,
+    onRead: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val coverBitmap = rememberCoverBitmap(book.coverPath, maxDimPx = 540)
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = surface,
+        titleContentColor = textPrimary,
+        textContentColor = textPrimary,
+        title = {
+            Text(
+                text = book.title.ifBlank { book.fileName },
+                color = textPrimary,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis
+            )
+        },
+        text = {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 420.dp)
+                    .verticalScroll(rememberScrollState())
+            ) {
+                if (coverBitmap != null) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Image(
+                            bitmap = coverBitmap,
+                            contentDescription = book.title,
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier
+                                .heightIn(max = 180.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                        )
+                    }
+                }
+
+                if (book.authors.isNotEmpty()) {
+                    BookMetaRow(
+                        label = stringResource(R.string.opds_book_authors),
+                        value = book.authors.joinToString(", "),
+                        labelColor = textSecondary,
+                        valueColor = textPrimary
+                    )
+                }
+
+                buildSeriesLabel(book)?.let { seriesLabel ->
+                    BookMetaRow(
+                        label = stringResource(R.string.shelf_book_series),
+                        value = seriesLabel,
+                        labelColor = textSecondary,
+                        valueColor = accent
+                    )
+                }
+
+                if (book.genres.isNotEmpty()) {
+                    BookMetaRow(
+                        label = stringResource(R.string.opds_book_genres),
+                        value = book.genres.joinToString(", "),
+                        labelColor = textSecondary,
+                        valueColor = textPrimary
+                    )
+                }
+
+                book.language?.takeIf { it.isNotBlank() }?.let { lang ->
+                    BookMetaRow(
+                        label = stringResource(R.string.opds_book_language),
+                        value = lang,
+                        labelColor = textSecondary,
+                        valueColor = textPrimary
+                    )
+                }
+
+                book.publishedDate?.takeIf { it.isNotBlank() }?.let { published ->
+                    BookMetaRow(
+                        label = stringResource(R.string.opds_book_issued),
+                        value = published,
+                        labelColor = textSecondary,
+                        valueColor = textPrimary
+                    )
+                }
+
+                if (progressPercent != null) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = stringResource(R.string.shelf_book_progress),
+                            color = textSecondary,
+                            fontSize = 11.sp
+                        )
+                        BookProgressIndicator(
+                            percent = progressPercent,
+                            compact = false,
+                            textPrimary = textPrimary,
+                            accent = accent
+                        )
+                    }
+                }
+
+                BookMetaRow(
+                    label = stringResource(R.string.shelf_book_file),
+                    value = book.fileName,
+                    labelColor = textSecondary,
+                    valueColor = textSecondary
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onRead) {
+                Text(stringResource(R.string.action_read), color = accent)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.action_close), color = textSecondary)
+            }
+        }
+    )
+}
+
+@Composable
+private fun BookProgressIndicator(
+    percent: Int,
+    compact: Boolean,
+    textPrimary: Color,
+    accent: Color
+) {
+    val clamped = percent.coerceIn(0, 100)
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        LinearProgressIndicator(
+            progress = { clamped / 100f },
+            color = accent,
+            trackColor = textPrimary.copy(alpha = 0.14f),
+            drawStopIndicator = {},
+            modifier = Modifier
+                .weight(1f)
+                .height(if (compact) 3.dp else 4.dp)
+                .clip(RoundedCornerShape(2.dp))
+        )
+        Text(
+            text = "$clamped%",
+            color = accent,
+            fontSize = if (compact) 10.sp else 11.sp,
+            fontWeight = FontWeight.Medium
+        )
+    }
+}
+
+@Composable
+private fun BookMetaRow(
+    label: String,
+    value: String,
+    labelColor: Color,
+    valueColor: Color
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(text = label, color = labelColor, fontSize = 11.sp)
+        Text(text = value, color = valueColor, fontSize = 13.sp, fontWeight = FontWeight.Medium)
     }
 }
 
@@ -761,6 +1178,40 @@ private fun buildSeriesLabel(item: LibraryBook): String? {
     val idx = item.seriesIndex?.ifBlank { null }
     return if (idx != null) "$s #$idx" else s
 }
+
+private val coverBitmapCache = LruCache<String, ImageBitmap>(64)
+
+@Composable
+private fun rememberCoverBitmap(coverPath: String?, maxDimPx: Int): ImageBitmap? {
+    val cacheKey = if (coverPath != null) "$coverPath@$maxDimPx" else null
+    var bitmap by remember(cacheKey) {
+        mutableStateOf(cacheKey?.let { coverBitmapCache.get(it) })
+    }
+    LaunchedEffect(cacheKey) {
+        if (cacheKey == null || bitmap != null) return@LaunchedEffect
+        val decoded = withContext(Dispatchers.IO) {
+            decodeSampledCover(coverPath!!, maxDimPx)
+        }
+        if (decoded != null) {
+            coverBitmapCache.put(cacheKey, decoded)
+            bitmap = decoded
+        }
+    }
+    return bitmap
+}
+
+private fun decodeSampledCover(path: String, maxDimPx: Int): ImageBitmap? = runCatching {
+    val file = File(path)
+    if (!file.exists()) return@runCatching null
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(path, bounds)
+    var sampleSize = 1
+    while ((bounds.outWidth / sampleSize) > maxDimPx * 2 || (bounds.outHeight / sampleSize) > maxDimPx * 2) {
+        sampleSize *= 2
+    }
+    val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+    BitmapFactory.decodeFile(path, opts)?.asImageBitmap()
+}.getOrNull()
 
 private fun parseSeriesNumber(raw: String?): Double {
     if (raw.isNullOrBlank()) return Double.MAX_VALUE
