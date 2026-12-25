@@ -12,6 +12,7 @@ local.properties
 *.hprof
 *.jks
 *.keystore
+keystore.properties
 
 # Local sample books (do not commit copyrighted files)
 app/src/main/assets/*.epub
