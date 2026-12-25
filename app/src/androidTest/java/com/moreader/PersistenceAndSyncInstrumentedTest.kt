@@ -386,18 +386,18 @@ class PersistenceAndSyncInstrumentedTest {
         assertEquals("2/7 · 2/3 (1/2)", formatReaderProgressLeft(summary, showTotalPages = true, showChapterPages = true))
         assertEquals("", formatReaderProgressLeft(summary, showTotalPages = false, showChapterPages = false))
 
-        val seekStart = resolveBookSeekTarget(doc, fraction = 0f, currentChapterIndex = 1, currentTotalPagesInChapter = 2)
+        val seekStart = resolveBookSeekTarget(multiDoc, fraction = 0f, currentChapterIndex = 1, currentTotalPagesInChapter = 2)
         assertEquals(0, seekStart.chapterIndex)
         assertEquals(0f, seekStart.pageFractionInChapter, 0.001f)
         assertEquals(0, seekStart.progressPercent)
         assertEquals(1, seekStart.estimatedBookPage)
 
-        val seekMid = resolveBookSeekTarget(doc, fraction = 0.5f, currentChapterIndex = 1, currentTotalPagesInChapter = 2)
+        val seekMid = resolveBookSeekTarget(multiDoc, fraction = 0.5f, currentChapterIndex = 1, currentTotalPagesInChapter = 2)
         assertEquals(2, seekMid.chapterIndex)
         assertEquals(50, seekMid.progressPercent)
         assertTrue(seekMid.pageFractionInChapter in 0f..1f)
 
-        val seekEnd = resolveBookSeekTarget(doc, fraction = 1f, currentChapterIndex = 1, currentTotalPagesInChapter = 2)
+        val seekEnd = resolveBookSeekTarget(multiDoc, fraction = 1f, currentChapterIndex = 1, currentTotalPagesInChapter = 2)
         assertEquals(2, seekEnd.chapterIndex)
         assertEquals(1f, seekEnd.pageFractionInChapter, 0.001f)
         assertEquals(100, seekEnd.progressPercent)

@@ -20,9 +20,6 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -59,8 +56,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.input.pointer.PointerEventPass
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.Density
@@ -90,9 +85,7 @@ import java.io.File
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
-import kotlin.math.abs
 import kotlin.time.Duration.Companion.milliseconds
-import kotlin.time.Duration.Companion.seconds
 
 class MainActivity : ComponentActivity() {
 
@@ -194,15 +187,13 @@ class MainActivity : ComponentActivity() {
             var shelfStatus by remember { mutableStateOf<String?>(null) }
             var openedBook by remember { mutableStateOf<ShelfBook?>(null) }
             var readerOverlayVisible by remember { mutableStateOf(false) }
-            var navBarTemporarilyRevealed by remember { mutableStateOf(false) }
-            var navBarRevealToken by remember { mutableIntStateOf(0) }
             val scope = rememberCoroutineScope()
 
             val isReading = openedBook != null
             val reserveStatusBarSpace = !isReading || settings.appearance.showStatusBar
-            val reserveActionBarSpace = settings.appearance.showActionBar
+            val reserveActionBarSpace = !isReading || settings.appearance.showActionBar
             val shouldShowStatusBar = reserveStatusBarSpace || readerOverlayVisible
-            val shouldShowActionBar = reserveActionBarSpace || navBarTemporarilyRevealed || (isReading && readerOverlayVisible)
+            val shouldShowActionBar = reserveActionBarSpace || readerOverlayVisible
 
             LaunchedEffect(openedBook?.bookId, openedBook?.fileUri) {
                 readerOverlayVisible = false
@@ -210,29 +201,6 @@ class MainActivity : ComponentActivity() {
 
             fun toggleReaderOverlay() {
                 readerOverlayVisible = !readerOverlayVisible
-            }
-
-            fun toggleActionBarReveal() {
-                if (settings.appearance.showActionBar) return
-                if (navBarTemporarilyRevealed) {
-                    navBarTemporarilyRevealed = false
-                } else {
-                    navBarTemporarilyRevealed = true
-                    navBarRevealToken++
-                }
-            }
-
-            LaunchedEffect(navBarRevealToken, navBarTemporarilyRevealed, settings.appearance.showActionBar) {
-                if (navBarTemporarilyRevealed && !settings.appearance.showActionBar) {
-                    delay(4.seconds)
-                    navBarTemporarilyRevealed = false
-                }
-            }
-
-            LaunchedEffect(settings.appearance.showActionBar) {
-                if (settings.appearance.showActionBar) {
-                    navBarTemporarilyRevealed = false
-                }
             }
 
             LaunchedEffect(tokens.isDark, tokens.background) {
@@ -465,11 +433,10 @@ class MainActivity : ComponentActivity() {
 
             BackHandler(enabled = openedBook != null || currentRoute != AppRoute.Bookshelf) {
                 when {
-                    openedBook != null && readerOverlayVisible -> {
-                        readerOverlayVisible = false
-                    }
                     openedBook != null -> {
+                        readerOverlayVisible = false
                         openedBook = null
+                        currentRouteKey = AppRoute.Bookshelf.toStorageKey()
                         progressByBookId = progressStore.loadAll()
                         lastActiveBookId = progressStore.getLastActiveBookId()
                     }
@@ -629,25 +596,7 @@ class MainActivity : ComponentActivity() {
                         .fillMaxSize()
                         .background(Color(tokens.background))
                         .then(if (reserveStatusBarSpace) Modifier.statusBarsPadding() else Modifier)
-                        .then(if (reserveActionBarSpace) Modifier.navigationBarsPadding() else Modifier)
-                        .pointerInput(settings.appearance.showActionBar, isReading) {
-                            if (settings.appearance.showActionBar || isReading) return@pointerInput
-                            awaitEachGesture {
-                                val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Final)
-                                val up = waitForUpOrCancellation(pass = PointerEventPass.Final) ?: return@awaitEachGesture
-                                if (up.isConsumed) return@awaitEachGesture
-                                val dx = abs(up.position.x - down.position.x)
-                                val dy = abs(up.position.y - down.position.y)
-                                val w = size.width.toFloat()
-                                val h = size.height.toFloat()
-                                if (dx < 24f && dy < 24f &&
-                                    up.position.x in (w * 0.3f)..(w * 0.7f) &&
-                                    up.position.y >= h * 0.75f
-                                ) {
-                                    toggleActionBarReveal()
-                                }
-                            }
-                        },
+                        .then(if (reserveActionBarSpace) Modifier.navigationBarsPadding() else Modifier),
                     contentAlignment = Alignment.Center
                 ) {
                     val active = openedBook
@@ -923,6 +872,7 @@ class MainActivity : ComponentActivity() {
                                         onBackToShelf = {
                                             readerOverlayVisible = false
                                             openedBook = null
+                                            currentRouteKey = AppRoute.Bookshelf.toStorageKey()
                                             progressByBookId = progressStore.loadAll()
                                             lastActiveBookId = progressStore.getLastActiveBookId()
                                         },
@@ -1100,28 +1050,6 @@ class MainActivity : ComponentActivity() {
                                 onSyncClick = { runSync(showSummary = true) },
                                 onDismissStatus = { shelfStatus = null },
                                 onNavigate = navigateTo
-                            )
-                        }
-                    }
-
-                    // При скрытой панели действий показываем компактную зону тапа внизу по центру,
-                    // чтобы её можно было вызвать поверх любого списка/контента
-                    if (!isReading && !shouldShowActionBar) {
-                        Box(
-                            contentAlignment = Alignment.BottomCenter,
-                            modifier = Modifier
-                                .align(Alignment.BottomCenter)
-                                .width(136.dp)
-                                .height(26.dp)
-                                .clickable { toggleActionBarReveal() }
-                                .padding(bottom = 6.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .width(42.dp)
-                                    .height(4.dp)
-                                    .clip(RoundedCornerShape(2.dp))
-                                    .background(Color(tokens.textSecondary).copy(alpha = 0.45f))
                             )
                         }
                     }
