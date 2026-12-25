@@ -1,0 +1,2014 @@
+package com.moreader
+
+import android.annotation.SuppressLint
+import android.graphics.BitmapFactory
+import android.util.Log
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.moreader.core.CatalogPlugin
+import com.moreader.core.OpdsCatalog
+import com.moreader.core.OpdsEntry
+import com.moreader.core.OpdsFeed
+import com.moreader.core.OpdsLink
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.net.HttpURLConnection
+import java.net.URI
+import java.util.UUID
+
+private val DOWNLOADED_COLOR = Color(0xFF66BB6A)
+private val ERROR_COLOR = Color(0xFFEF5350)
+
+@SuppressLint("LocalContextGetResourceValueCall")
+@Composable
+fun OpdsScreen(ctx: PluginScreenContext) {
+    val bg = Color(ctx.tokens.background)
+    val surface = Color(ctx.tokens.surface)
+    val fg = Color(ctx.tokens.textPrimary)
+    val fgSecondary = Color(ctx.tokens.textSecondary)
+    val accent = Color(ctx.tokens.accent)
+
+    val catalogPlugin = remember(ctx.plugin, ctx.host) {
+        (ctx.plugin as? CatalogPlugin) ?: ctx.host.getCatalogPlugins().firstOrNull()
+    }
+
+    val context = LocalContext.current
+    val historyStore = remember(context) { OpdsDownloadHistoryStore(context.applicationContext) }
+
+    val uiStateHolder = remember(ctx.stateStore, ctx.plugin.routeId) {
+        ctx.stateStore.getOrPut("state:${ctx.plugin.routeId}") {
+            mutableStateOf(OpdsUiState())
+        }
+    }
+    var state by uiStateHolder
+
+    val scope = rememberCoroutineScope()
+    var activeRequestToken by remember { mutableIntStateOf(0) }
+    var activeFetchJob by remember { mutableStateOf<Job?>(null) }
+
+    var showCatalogDialog by remember { mutableStateOf(false) }
+    var editingCatalogId by remember { mutableStateOf<String?>(null) }
+    var dialogUrl by remember { mutableStateOf("") }
+    var dialogName by remember { mutableStateOf("") }
+    var dialogStatus by remember { mutableStateOf<String?>(null) }
+    var dialogChecking by remember { mutableStateOf(false) }
+    var dialogVerified by remember { mutableStateOf(false) }
+    var catalogToDelete by remember { mutableStateOf<OpdsCatalog?>(null) }
+    var downloadedActionTarget by remember { mutableStateOf<Pair<String, OpdsEntry>?>(null) }
+
+    // Синхронизируем историю скачанных книг при каждом открытии экрана OPDS (удаляем пропавшие файлы)
+    LaunchedEffect(Unit) {
+        val existingKeys = withContext(Dispatchers.IO) { historyStore.pruneMissing() }
+        state = state.copy(downloadedEntryKeys = existingKeys)
+    }
+
+    @SuppressLint("LocalContextGetResourceValueCall")
+    fun fetchIntoStack(
+        targetUrl: String,
+        newStack: List<OpdsCrumb>,
+        catalogName: String = state.catalogName,
+        useCache: Boolean = false
+    ) {
+        val cached = if (useCache) state.feedCache[targetUrl] else null
+        if (cached != null) {
+            activeFetchJob?.cancel()
+            activeRequestToken++
+            state = state.copy(
+                catalogName = catalogName,
+                navStack = newStack,
+                currentFeed = cached,
+                openedBook = null,
+                isLoading = false,
+                error = null,
+                isSelectionMode = false,
+                selectedEntryIds = emptySet()
+            )
+            return
+        }
+
+        val plugin = catalogPlugin
+        if (plugin == null) {
+            state = state.copy(
+                catalogName = catalogName,
+                navStack = newStack,
+                openedBook = null,
+                isLoading = false,
+                error = context.getString(R.string.opds_no_plugin)
+            )
+            return
+        }
+
+        activeFetchJob?.cancel()
+        val token = ++activeRequestToken
+        state = state.copy(
+            catalogName = catalogName,
+            navStack = newStack,
+            openedBook = null,
+            isLoading = true,
+            error = null,
+            isSelectionMode = false,
+            selectedEntryIds = emptySet()
+        )
+
+        activeFetchJob = scope.launch {
+            val result = try {
+                Result.success(withContext(Dispatchers.IO) { plugin.fetchFeed(targetUrl) })
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                Log.e("OpdsScreen", "fetchFeed failed for $targetUrl", e)
+                Result.failure(e)
+            }
+            if (token != activeRequestToken) return@launch
+            result.onSuccess { feed ->
+                val updatedStack = if (newStack.isNotEmpty() && newStack.last().title.isBlank() && feed.title.isNotBlank()) {
+                    newStack.dropLast(1) + newStack.last().copy(title = feed.title)
+                } else {
+                    newStack
+                }
+                state = state.copy(
+                    navStack = updatedStack,
+                    currentFeed = feed,
+                    feedCache = state.feedCache + (targetUrl to feed),
+                    isLoading = false,
+                    error = null
+                )
+            }.onFailure { err ->
+                state = state.copy(
+                    isLoading = false,
+                    error = ErrorLocalizer.format(context, err)
+                )
+            }
+        }
+    }
+
+    fun openCatalog(catalog: OpdsCatalog) {
+        val rootCrumb = OpdsCrumb(url = catalog.url, title = catalog.name)
+        state = state.copy(
+            catalogName = catalog.name,
+            navStack = listOf(rootCrumb),
+            currentFeed = null,
+            openedBook = null,
+            error = null
+        )
+        fetchIntoStack(catalog.url, listOf(rootCrumb), catalogName = catalog.name, useCache = false)
+    }
+
+    fun openSubFeed(url: String, title: String) {
+        val crumbTitle = title.ifBlank { url }
+        val newStack = state.navStack + OpdsCrumb(url = url, title = crumbTitle)
+        fetchIntoStack(url, newStack, useCache = false)
+    }
+
+    fun jumpToCrumb(index: Int) {
+        if (index !in state.navStack.indices) return
+        if (index == state.navStack.lastIndex && state.openedBook != null) {
+            state = state.copy(openedBook = null)
+            return
+        }
+        val targetStack = state.navStack.take(index + 1)
+        val target = targetStack.last()
+        fetchIntoStack(target.url, targetStack, useCache = true)
+    }
+
+    fun retryCurrentFeed() {
+        val currentUrl = state.currentUrl ?: return
+        fetchIntoStack(currentUrl, state.navStack, useCache = false)
+    }
+
+    @SuppressLint("LocalContextGetResourceValueCall")
+    fun downloadSingle(entry: OpdsEntry, key: String, explicitLink: OpdsLink? = null) {
+        val plugin = catalogPlugin ?: return
+        if (state.isBusyDownloading) return
+
+        val catalogRootUrl = state.navStack.firstOrNull()?.url.orEmpty()
+        val feedUrl = state.currentUrl.orEmpty()
+
+        state = state.copy(downloadingEntryId = key, statusMessage = null)
+        scope.launch {
+            val res = BookDownloader.downloadAndSave(
+                context = context,
+                catalogPlugin = plugin,
+                host = ctx.host,
+                entry = entry,
+                scanDirectories = ctx.settings.library.scanDirectories,
+                explicitLink = explicitLink
+            )
+            res.fold(
+                onSuccess = { saved ->
+                    withContext(Dispatchers.IO) {
+                        historyStore.record(
+                            DownloadedOpdsRecord(
+                                entryKey = key,
+                                catalogUrl = catalogRootUrl,
+                                feedUrl = feedUrl,
+                                title = entry.title,
+                                fileName = saved.fileName,
+                                savedUri = saved.savedUri
+                            )
+                        )
+                    }
+                    val [hintSeries, hintIndex] = extractSeriesHint(entry)
+                    ctx.onBookFileAdded(
+                        saved.savedUri,
+                        saved.fileName,
+                        BookMetaHint(
+                            title = entry.title.ifBlank { null },
+                            authors = entry.authors,
+                            series = hintSeries,
+                            seriesIndex = hintIndex,
+                            genres = entry.categories,
+                            publishedDate = entry.issued
+                        )
+                    )
+                    val remainingFailures = state.failedDownloads.filterNot { it.entryKey == key }
+                    state = state.copy(
+                        downloadingEntryId = null,
+                        downloadedEntryKeys = state.downloadedEntryKeys + key,
+                        selectedEntryIds = state.selectedEntryIds - key,
+                        failedDownloads = remainingFailures,
+                        isFailuresExpanded = if (remainingFailures.isEmpty()) false else state.isFailuresExpanded,
+                        statusMessage = context.getString(R.string.opds_download_saved, saved.fileName)
+                    )
+                },
+                onFailure = { err ->
+                    val reason = ErrorLocalizer.format(context, err)
+                    val updatedFailures = state.failedDownloads.filterNot { it.entryKey == key } +
+                        FailedDownload(entryKey = key, entry = entry, reason = reason)
+                    state = state.copy(
+                        downloadingEntryId = null,
+                        failedDownloads = updatedFailures,
+                        statusMessage = context.getString(R.string.opds_download_failed, reason)
+                    )
+                }
+            )
+        }
+    }
+
+    @SuppressLint("LocalContextGetResourceValueCall")
+    fun runBatchDownloads(targets: List<Pair<String, OpdsEntry>>) {
+        val plugin = catalogPlugin ?: return
+        if (state.isBusyDownloading || targets.isEmpty()) return
+
+        val catalogRootUrl = state.navStack.firstOrNull()?.url.orEmpty()
+        val feedUrl = state.currentUrl.orEmpty()
+
+        state = state.copy(
+            batchProgress = BatchDownloadProgress(completed = 0, total = targets.size),
+            statusMessage = null
+        )
+
+        scope.launch {
+            var succeeded = 0
+            val attemptFailures = mutableListOf<FailedDownload>()
+            val attemptedKeys = targets.map { it.first }.toSet()
+
+            targets.forEachIndexed { idx, [key, entry] ->
+                val res = BookDownloader.downloadAndSave(
+                    context = context,
+                    catalogPlugin = plugin,
+                    host = ctx.host,
+                    entry = entry,
+                    scanDirectories = ctx.settings.library.scanDirectories
+                )
+                res.fold(
+                    onSuccess = { saved ->
+                        succeeded++
+                        withContext(Dispatchers.IO) {
+                            historyStore.record(
+                                DownloadedOpdsRecord(
+                                    entryKey = key,
+                                    catalogUrl = catalogRootUrl,
+                                    feedUrl = feedUrl,
+                                    title = entry.title,
+                                    fileName = saved.fileName,
+                                    savedUri = saved.savedUri
+                                )
+                            )
+                        }
+                        val [hintSeries, hintIndex] = extractSeriesHint(entry)
+                        ctx.onBookFileAdded(
+                            saved.savedUri,
+                            saved.fileName,
+                            BookMetaHint(
+                                title = entry.title.ifBlank { null },
+                                authors = entry.authors,
+                                series = hintSeries,
+                                seriesIndex = hintIndex,
+                                genres = entry.categories,
+                                publishedDate = entry.issued
+                            )
+                        )
+                        state = state.copy(
+                            downloadedEntryKeys = state.downloadedEntryKeys + key,
+                            selectedEntryIds = state.selectedEntryIds - key,
+                            failedDownloads = state.failedDownloads.filterNot { it.entryKey == key },
+                            batchProgress = BatchDownloadProgress(completed = idx + 1, total = targets.size)
+                        )
+                    },
+                    onFailure = { err ->
+                        val reason = ErrorLocalizer.format(context, err)
+                        val failedItem = FailedDownload(entryKey = key, entry = entry, reason = reason)
+                        attemptFailures.add(failedItem)
+                        val merged = state.failedDownloads.filterNot { it.entryKey == key } + failedItem
+                        state = state.copy(
+                            failedDownloads = merged,
+                            batchProgress = BatchDownloadProgress(completed = idx + 1, total = targets.size)
+                        )
+                    }
+                )
+            }
+
+            val finalFailures = state.failedDownloads.filterNot { it.entryKey in attemptedKeys } + attemptFailures
+            val failedKeys = finalFailures.map { it.entryKey }.toSet()
+            val allSucceeded = finalFailures.isEmpty()
+
+            state = state.copy(
+                batchProgress = null,
+                failedDownloads = finalFailures,
+                isFailuresExpanded = if (allSucceeded) false else state.isFailuresExpanded,
+                isSelectionMode = if (allSucceeded) false else state.isSelectionMode,
+                selectedEntryIds = if (allSucceeded) emptySet() else state.selectedEntryIds.intersect(failedKeys),
+                statusMessage = context.getString(R.string.opds_batch_result, succeeded, attemptFailures.size)
+            )
+        }
+    }
+
+    fun downloadSelectedBatch() {
+        val feed = state.currentFeed ?: return
+        val targets = feed.entries.mapIndexedNotNull { index, entry ->
+            val key = opdsEntryKey(entry, index)
+            if (key in state.selectedEntryIds && entry.acquisitionLinks.isNotEmpty()) key to entry else null
+        }
+        runBatchDownloads(targets)
+    }
+
+    fun retryAllFailed() {
+        val targets = state.failedDownloads.map { it.entryKey to it.entry }
+        runBatchDownloads(targets)
+    }
+
+    @SuppressLint("LocalContextGetResourceValueCall")
+    fun openDownloadedBook(entryKey: String) {
+        if (state.isBusyDownloading) return
+        scope.launch {
+            val record = withContext(Dispatchers.IO) { historyStore.findByKey(entryKey) }
+            if (record == null) {
+                state = state.copy(
+                    downloadedEntryKeys = state.downloadedEntryKeys - entryKey,
+                    statusMessage = context.getString(R.string.err_file_not_found)
+                )
+                return@launch
+            }
+            val parser = ctx.host.getParserForFile(record.fileName)
+            if (parser == null) {
+                state = state.copy(
+                    statusMessage = context.getString(R.string.err_unsupported_format, record.fileName)
+                )
+                return@launch
+            }
+            state = state.copy(downloadingEntryId = entryKey, statusMessage = null)
+            val parsed = try {
+                val bytes = BookDownloader.readSavedBytes(context, record.savedUri)
+                if (bytes == null) {
+                    withContext(Dispatchers.IO) { historyStore.removeByKey(entryKey) }
+                    state = state.copy(
+                        downloadingEntryId = null,
+                        downloadedEntryKeys = state.downloadedEntryKeys - entryKey,
+                        statusMessage = context.getString(R.string.err_file_not_found)
+                    )
+                    return@launch
+                }
+                val doc = withContext(Dispatchers.IO) { parser.parse(bytes) }
+                Result.success(ShelfBook(fileName = record.fileName, document = doc))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                Log.e("OpdsScreen", "Failed to open downloaded book '${record.fileName}'", e)
+                Result.failure(e)
+            }
+            state = state.copy(downloadingEntryId = null)
+            parsed.onSuccess { book ->
+                ctx.onOpenBook(book)
+            }.onFailure { err ->
+                state = state.copy(
+                    statusMessage = context.getString(R.string.opds_status_error, ErrorLocalizer.format(context, err))
+                )
+            }
+        }
+    }
+
+    @SuppressLint("LocalContextGetResourceValueCall")
+    fun deleteDownloadedBook(entryKey: String) {
+        if (state.isBusyDownloading) return
+        scope.launch {
+            val record = withContext(Dispatchers.IO) { historyStore.findByKey(entryKey) }
+            if (record == null) {
+                state = state.copy(
+                    downloadedEntryKeys = state.downloadedEntryKeys - entryKey,
+                    statusMessage = context.getString(R.string.err_file_not_found)
+                )
+                return@launch
+            }
+            val deleted = BookDownloader.deleteSavedFile(context, record.savedUri)
+            if (deleted) {
+                withContext(Dispatchers.IO) { historyStore.removeByKey(entryKey) }
+                ctx.onBookFileRemoved(record.savedUri)
+                state = state.copy(
+                    downloadedEntryKeys = state.downloadedEntryKeys - entryKey,
+                    statusMessage = context.getString(R.string.opds_book_deleted, record.fileName)
+                )
+            } else {
+                state = state.copy(
+                    statusMessage = context.getString(R.string.err_delete_failed)
+                )
+            }
+        }
+    }
+
+    // Если вернулись в незагруженный каталог (например, после прерванного запроса) — догружаем
+    LaunchedEffect(state.navStack, state.currentFeed, state.isLoading, state.error) {
+        val lastUrl = state.currentUrl
+        if (lastUrl != null && state.currentFeed == null && !state.isLoading && state.error == null) {
+            fetchIntoStack(lastUrl, state.navStack, useCache = true)
+        }
+    }
+
+    // Сбрасываем флаги активных корутин при уходе с экрана, сохраняя стек, историю и кэш
+    DisposableEffect(Unit) {
+        onDispose {
+            if (state.isLoading || state.isBusyDownloading) {
+                state = state.copy(
+                    isLoading = false,
+                    downloadingEntryId = null,
+                    batchProgress = null
+                )
+            }
+        }
+    }
+
+    val handleBack: () -> Unit = {
+        when {
+            state.openedBook != null -> {
+                state = state.copy(openedBook = null)
+            }
+            state.isSelectionMode -> {
+                state = state.copy(isSelectionMode = false, selectedEntryIds = emptySet())
+            }
+            state.canGoBack -> {
+                val previousStack = state.navStack.dropLast(1)
+                fetchIntoStack(previousStack.last().url, previousStack, useCache = true)
+            }
+            state.isInCatalog -> {
+                activeFetchJob?.cancel()
+                activeRequestToken++
+                state = state.copy(
+                    catalogName = "",
+                    navStack = emptyList(),
+                    currentFeed = null,
+                    openedBook = null,
+                    isLoading = false,
+                    error = null,
+                    isSelectionMode = false,
+                    selectedEntryIds = emptySet()
+                )
+            }
+            else -> ctx.onBackToShelf()
+        }
+    }
+
+    BackHandler(onBack = handleBack)
+
+    val downloadableKeysInFeed = remember(state.currentFeed) {
+        state.currentFeed?.entries?.mapIndexedNotNull { index, entry ->
+            if (entry.acquisitionLinks.isNotEmpty()) opdsEntryKey(entry, index) else null
+        }.orEmpty()
+    }
+    val hasDownloadableBooks = downloadableKeysInFeed.isNotEmpty()
+    val untitledLabel = stringResource(R.string.opds_untitled)
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(bg)
+            .padding(horizontal = 16.dp)
+    ) {
+        AppTopBar(
+            title = when {
+                state.openedBook != null -> state.openedBook!!.second.title.ifBlank { untitledLabel }
+                state.isSelectionMode -> stringResource(R.string.opds_selected_count, state.selectedEntryIds.size)
+                state.isInCatalog -> state.navStack.lastOrNull()?.title?.ifBlank { state.catalogName } ?: state.catalogName
+                else -> stringResource(R.string.menu_opds)
+            },
+            tokens = ctx.tokens,
+            host = ctx.host,
+            registry = ctx.registry,
+            currentRoute = ctx.currentRoute,
+            onNavigate = ctx.onNavigate,
+            onBack = handleBack,
+            actions = {
+                if (!state.isInCatalog) {
+                    Text(
+                        text = stringResource(R.string.settings_add_plus),
+                        color = accent,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier
+                            .clickable {
+                                editingCatalogId = null
+                                dialogUrl = ""
+                                dialogName = ""
+                                dialogStatus = null
+                                dialogChecking = false
+                                dialogVerified = false
+                                showCatalogDialog = true
+                            }
+                            .padding(horizontal = 6.dp, vertical = 4.dp)
+                    )
+                } else if (state.openedBook == null && hasDownloadableBooks && state.batchProgress == null) {
+                    Text(
+                        text = stringResource(
+                            if (state.isSelectionMode) R.string.action_cancel else R.string.opds_select_mode
+                        ),
+                        color = accent,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier
+                            .clickable {
+                                state = if (state.isSelectionMode) {
+                                    state.copy(isSelectionMode = false, selectedEntryIds = emptySet())
+                                } else {
+                                    state.copy(isSelectionMode = true, selectedEntryIds = emptySet())
+                                }
+                            }
+                            .padding(horizontal = 6.dp, vertical = 4.dp)
+                    )
+                }
+            }
+        )
+
+        if (state.isInCatalog) {
+            OpdsBreadcrumbs(
+                crumbs = state.navStack,
+                openedBookTitle = state.openedBook?.second?.title?.ifBlank { untitledLabel },
+                fg = fg,
+                fgSecondary = fgSecondary,
+                accent = accent,
+                onCrumbClick = { idx -> jumpToCrumb(idx) }
+            )
+        }
+
+        val notif = ctx.settings.notifications
+        if (state.failedDownloads.isNotEmpty() && state.openedBook == null && notif.canShowErrors) {
+            FailedDownloadsBanner(
+                failures = state.failedDownloads,
+                statusMessage = state.statusMessage,
+                expanded = state.isFailuresExpanded,
+                isBusy = state.isBusyDownloading,
+                fg = fg,
+                fgSecondary = fgSecondary,
+                accent = accent,
+                onToggleExpanded = {
+                    state = state.copy(isFailuresExpanded = !state.isFailuresExpanded)
+                },
+                onRetryAll = { retryAllFailed() },
+                onRetrySingle = { item -> downloadSingle(item.entry, item.entryKey) },
+                onDismiss = {
+                    state = state.copy(
+                        failedDownloads = emptyList(),
+                        isFailuresExpanded = false,
+                        statusMessage = null
+                    )
+                }
+            )
+        } else if (state.openedBook == null && notif.canShowDownloadInfo) {
+            state.statusMessage?.let { msg ->
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 8.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(accent.copy(alpha = 0.14f))
+                        .border(1.dp, accent.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                ) {
+                    Text(
+                        text = msg,
+                        color = fg,
+                        fontSize = 13.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f).padding(end = 8.dp)
+                    )
+                    Text(
+                        text = "✕",
+                        color = fgSecondary,
+                        fontSize = 14.sp,
+                        modifier = Modifier
+                            .clickable { state = state.copy(statusMessage = null) }
+                            .padding(4.dp)
+                    )
+                }
+            }
+        }
+
+        if (!state.isInCatalog) {
+            OpdsCatalogList(
+                catalogs = ctx.settings.library.opdsCatalogs,
+                fg = fg,
+                fgSecondary = fgSecondary,
+                accent = accent,
+                onOpen = { openCatalog(it) },
+                onEdit = { catalog ->
+                    editingCatalogId = catalog.id
+                    dialogUrl = catalog.url
+                    dialogName = catalog.name
+                    dialogStatus = null
+                    dialogChecking = false
+                    dialogVerified = true
+                    showCatalogDialog = true
+                },
+                onDelete = { catalog ->
+                    catalogToDelete = catalog
+                }
+            )
+        } else if (state.openedBook != null) {
+            val [bookKey, bookEntry] = state.openedBook!!
+            OpdsBookDetailView(
+                entryKey = bookKey,
+                entry = bookEntry,
+                state = state,
+                ctx = ctx,
+                bg = bg,
+                fg = fg,
+                fgSecondary = fgSecondary,
+                accent = accent,
+                onDownload = { link -> downloadSingle(bookEntry, bookKey, explicitLink = link) },
+                onRead = { openDownloadedBook(bookKey) },
+                onDelete = { deleteDownloadedBook(bookKey) },
+                onOpenRelated = { link ->
+                    val label = link.title?.ifBlank { null } ?: bookEntry.authors.firstOrNull() ?: link.href
+                    openSubFeed(link.href, label)
+                }
+            )
+        } else {
+            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                when {
+                    state.isLoading -> {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier.align(Alignment.Center)
+                        ) {
+                            CircularProgressIndicator(color = accent)
+                            Text(
+                                text = stringResource(R.string.opds_loading),
+                                color = fgSecondary,
+                                fontSize = 14.sp
+                            )
+                        }
+                    }
+                    state.error != null -> {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .padding(24.dp)
+                        ) {
+                            Text(
+                                text = stringResource(R.string.opds_status_error, state.error.orEmpty()),
+                                color = fg,
+                                fontSize = 14.sp
+                            )
+                            TextButton(onClick = { retryCurrentFeed() }) {
+                                Text(
+                                    text = stringResource(R.string.action_retry),
+                                    color = accent,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
+                    state.currentFeed != null -> {
+                        OpdsFeedList(
+                            feed = state.currentFeed!!,
+                            state = state,
+                            ctx = ctx,
+                            fg = fg,
+                            fgSecondary = fgSecondary,
+                            accent = accent,
+                            onNavigateFolder = { url, title -> openSubFeed(url, title) },
+                            onOpenBookDetail = { key, entry ->
+                                state = state.copy(openedBook = key to entry)
+                            },
+                            onDownloadSingle = { entry, key -> downloadSingle(entry, key) },
+                            onDownloadedBookAction = { entry, key ->
+                                downloadedActionTarget = key to entry
+                            },
+                            onToggleFlag = { key ->
+                                val next = if (key in state.selectedEntryIds) {
+                                    state.selectedEntryIds - key
+                                } else {
+                                    state.selectedEntryIds + key
+                                }
+                                state = state.copy(
+                                    isSelectionMode = state.isSelectionMode || next.isNotEmpty(),
+                                    selectedEntryIds = next
+                                )
+                            },
+                            onStartSelection = { key ->
+                                state = state.copy(
+                                    isSelectionMode = true,
+                                    selectedEntryIds = state.selectedEntryIds + key
+                                )
+                            }
+                        )
+                    }
+                }
+            }
+
+            if (state.batchProgress != null || state.isSelectionMode) {
+                HorizontalDivider(color = fg.copy(alpha = 0.12f))
+                val progress = state.batchProgress
+                if (progress != null) {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(surface)
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                    ) {
+                        Text(
+                            text = stringResource(R.string.opds_batch_progress, progress.completed, progress.total),
+                            color = fg,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                        LinearProgressIndicator(
+                            progress = {
+                                if (progress.total > 0) progress.completed.toFloat() / progress.total.toFloat() else 0f
+                            },
+                            color = accent,
+                            trackColor = fg.copy(alpha = 0.15f),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                } else {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 8.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = stringResource(R.string.opds_select_all),
+                                color = accent,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(accent.copy(alpha = 0.14f))
+                                    .clickable {
+                                        val notDownloaded = downloadableKeysInFeed.filterNot { it in state.downloadedEntryKeys }
+                                        val nextSet = if (notDownloaded.isNotEmpty() && !notDownloaded.all { it in state.selectedEntryIds }) {
+                                            notDownloaded.toSet()
+                                        } else {
+                                            downloadableKeysInFeed.toSet()
+                                        }
+                                        state = state.copy(selectedEntryIds = nextSet)
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                            )
+                            Text(
+                                text = stringResource(R.string.opds_deselect_all),
+                                color = fgSecondary,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(fg.copy(alpha = 0.08f))
+                                    .clickable { state = state.copy(selectedEntryIds = emptySet()) }
+                                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                            )
+                        }
+
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = stringResource(R.string.opds_selected_count, state.selectedEntryIds.size),
+                                color = fg,
+                                fontSize = 14.sp
+                            )
+                            val canDownload = state.selectedEntryIds.isNotEmpty() && !state.isBusyDownloading
+                            Text(
+                                text = stringResource(R.string.opds_download_selected, state.selectedEntryIds.size),
+                                color = if (canDownload) bg else fgSecondary,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (canDownload) accent else fg.copy(alpha = 0.12f))
+                                    .clickable(enabled = canDownload) { downloadSelectedBatch() }
+                                    .padding(horizontal = 16.dp, vertical = 10.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showCatalogDialog) {
+        AlertDialog(
+            onDismissRequest = { showCatalogDialog = false },
+            title = {
+                Text(
+                    stringResource(
+                        if (editingCatalogId == null) R.string.opds_dialog_add_title
+                        else R.string.opds_dialog_edit_title
+                    )
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = dialogUrl,
+                        onValueChange = {
+                            dialogUrl = it
+                            dialogVerified = false
+                            dialogStatus = null
+                        },
+                        label = { Text(stringResource(R.string.opds_url_label)) },
+                        singleLine = true,
+                        enabled = editingCatalogId == null
+                    )
+                    if (editingCatalogId == null) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            TextButton(
+                                enabled = !dialogChecking && dialogUrl.isNotBlank(),
+                                onClick = {
+                                    dialogChecking = true
+                                    dialogStatus = context.getString(R.string.opds_checking)
+                                    scope.launch {
+                                        val res = probeOpdsCatalog(dialogUrl)
+                                        dialogChecking = false
+                                        res.onSuccess { title ->
+                                            dialogVerified = true
+                                            if (dialogName.isBlank()) dialogName = title
+                                            dialogStatus = context.getString(R.string.opds_status_ok, title)
+                                        }.onFailure { err ->
+                                            dialogVerified = false
+                                            dialogStatus = context.getString(
+                                                R.string.opds_status_error,
+                                                ErrorLocalizer.format(context, err)
+                                            )
+                                        }
+                                    }
+                                }
+                            ) {
+                                Text(if (dialogChecking) "…" else stringResource(R.string.opds_check))
+                            }
+
+                            dialogStatus?.let {
+                                Text(
+                                    text = it,
+                                    fontSize = 12.sp,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                    OutlinedTextField(
+                        value = dialogName,
+                        onValueChange = { dialogName = it },
+                        label = { Text(stringResource(R.string.opds_name_label)) },
+                        singleLine = true
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = dialogVerified && dialogName.isNotBlank() && dialogUrl.isNotBlank(),
+                    onClick = {
+                        val normalizedUrl = dialogUrl.trim().let {
+                            if (it.startsWith("http://") || it.startsWith("https://")) it else "https://$it"
+                        }
+                        val list = ctx.settings.library.opdsCatalogs
+                        val updated = if (editingCatalogId == null) {
+                            list + OpdsCatalog(
+                                id = UUID.randomUUID().toString(),
+                                name = dialogName.trim(),
+                                url = normalizedUrl
+                            )
+                        } else {
+                            list.map {
+                                if (it.id == editingCatalogId) it.copy(name = dialogName.trim()) else it
+                            }
+                        }
+                        ctx.onSettingsChange(
+                            ctx.settings.copy(
+                                library = ctx.settings.library.copy(opdsCatalogs = updated)
+                            )
+                        )
+                        showCatalogDialog = false
+                    }
+                ) { Text(stringResource(R.string.action_save)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showCatalogDialog = false }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
+            }
+        )
+    }
+
+    catalogToDelete?.let { target ->
+        AlertDialog(
+            onDismissRequest = { catalogToDelete = null },
+            title = { Text(stringResource(R.string.opds_delete_confirm_title)) },
+            text = { Text(stringResource(R.string.opds_delete_confirm_message, target.name)) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val updated = ctx.settings.library.opdsCatalogs.filterNot { it.id == target.id }
+                        ctx.onSettingsChange(
+                            ctx.settings.copy(
+                                library = ctx.settings.library.copy(opdsCatalogs = updated)
+                            )
+                        )
+                        catalogToDelete = null
+                    }
+                ) { Text(stringResource(R.string.action_delete)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { catalogToDelete = null }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
+            }
+        )
+    }
+
+    downloadedActionTarget?.let { [targetKey, targetEntry] ->
+        AlertDialog(
+            onDismissRequest = { downloadedActionTarget = null },
+            title = { Text(stringResource(R.string.opds_downloaded_actions_title)) },
+            text = {
+                Text(
+                    text = targetEntry.title.ifBlank { stringResource(R.string.opds_untitled) },
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        downloadedActionTarget = null
+                        openDownloadedBook(targetKey)
+                    }
+                ) { Text(stringResource(R.string.action_read)) }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(
+                        onClick = {
+                            downloadedActionTarget = null
+                            deleteDownloadedBook(targetKey)
+                        }
+                    ) { Text(stringResource(R.string.action_delete), color = ERROR_COLOR) }
+                    TextButton(onClick = { downloadedActionTarget = null }) {
+                        Text(stringResource(R.string.action_cancel))
+                    }
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun OpdsBreadcrumbs(
+    crumbs: List<OpdsCrumb>,
+    openedBookTitle: String?,
+    fg: Color,
+    fgSecondary: Color,
+    accent: Color,
+    onCrumbClick: (Int) -> Unit
+) {
+    val scrollState = rememberScrollState()
+    LaunchedEffect(crumbs.size, openedBookTitle) {
+        scrollState.animateScrollTo(scrollState.maxValue)
+    }
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 8.dp)
+            .horizontalScroll(scrollState)
+    ) {
+        crumbs.forEachIndexed { index, crumb ->
+            val isLast = index == crumbs.lastIndex && openedBookTitle == null
+            if (index > 0) {
+                Text(
+                    text = " › ",
+                    color = fgSecondary,
+                    fontSize = 13.sp
+                )
+            }
+            Text(
+                text = crumb.title,
+                color = if (isLast) fg else accent,
+                fontSize = 13.sp,
+                fontWeight = if (isLast) FontWeight.SemiBold else FontWeight.Normal,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .widthIn(max = 180.dp)
+                    .clip(RoundedCornerShape(4.dp))
+                    .clickable(enabled = !isLast) { onCrumbClick(index) }
+                    .padding(horizontal = 4.dp, vertical = 2.dp)
+            )
+        }
+        if (openedBookTitle != null) {
+            Text(
+                text = " › ",
+                color = fgSecondary,
+                fontSize = 13.sp
+            )
+            Text(
+                text = openedBookTitle,
+                color = fg,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .widthIn(max = 180.dp)
+                    .padding(horizontal = 4.dp, vertical = 2.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun BookFlagBox(
+    isSelected: Boolean,
+    isDownloaded: Boolean,
+    accent: Color,
+    fgSecondary: Color,
+    bg: Color,
+    onClick: () -> Unit
+) {
+    val shape = RoundedCornerShape(5.dp)
+    val fillColor = when {
+        isSelected -> accent
+        isDownloaded -> DOWNLOADED_COLOR
+        else -> Color.Transparent
+    }
+    val borderColor = when {
+        isSelected -> accent
+        isDownloaded -> DOWNLOADED_COLOR
+        else -> fgSecondary.copy(alpha = 0.65f)
+    }
+
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .padding(end = 10.dp)
+            .size(22.dp)
+            .clip(shape)
+            .background(fillColor)
+            .border(1.5.dp, borderColor, shape)
+            .clickable(onClick = onClick)
+    ) {
+        if (isSelected || isDownloaded) {
+            Text(
+                text = "✓",
+                color = bg,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun OpdsFeedList(
+    feed: OpdsFeed,
+    state: OpdsUiState,
+    ctx: PluginScreenContext,
+    fg: Color,
+    fgSecondary: Color,
+    accent: Color,
+    onNavigateFolder: (String, String) -> Unit,
+    onOpenBookDetail: (String, OpdsEntry) -> Unit,
+    onDownloadSingle: (OpdsEntry, String) -> Unit,
+    onDownloadedBookAction: (OpdsEntry, String) -> Unit,
+    onToggleFlag: (String) -> Unit,
+    onStartSelection: (String) -> Unit
+) {
+    val bg = Color(ctx.tokens.background)
+    val untitledLabel = stringResource(R.string.opds_untitled)
+
+    if (feed.entries.isEmpty()) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(24.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = stringResource(R.string.opds_empty_feed),
+                color = fgSecondary,
+                fontSize = 15.sp
+            )
+        }
+        return
+    }
+
+    LazyColumn(
+        contentPadding = PaddingValues(vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = Modifier.fillMaxSize()
+    ) {
+        itemsIndexed(
+            items = feed.entries,
+            key = { index, entry -> "${opdsEntryKey(entry, index)}_$index" }
+        ) { index, entry ->
+            val key = opdsEntryKey(entry, index)
+            val isBook = entry.acquisitionLinks.isNotEmpty()
+            val navHref = entry.navHref
+            val isFolder = navHref != null
+            val isSelected = key in state.selectedEntryIds
+            val isDownloaded = key in state.downloadedEntryKeys
+            val failure = state.failedDownloads.firstOrNull { it.entryKey == key }
+            val isDownloadingThis = state.downloadingEntryId == key
+            val preferredLink = remember(entry) { BookDownloader.pickBestLink(entry, ctx.host) }
+            val displayTitle = entry.title.ifBlank { untitledLabel }
+            val shape = RoundedCornerShape(8.dp)
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(shape)
+                    .background(
+                        when {
+                            isSelected -> accent.copy(alpha = 0.14f)
+                            failure != null -> ERROR_COLOR.copy(alpha = 0.10f)
+                            else -> fg.copy(alpha = 0.06f)
+                        }
+                    )
+                    .border(
+                        width = 1.dp,
+                        color = when {
+                            isSelected -> accent
+                            failure != null -> ERROR_COLOR.copy(alpha = 0.55f)
+                            isDownloaded -> DOWNLOADED_COLOR.copy(alpha = 0.45f)
+                            else -> fg.copy(alpha = 0.12f)
+                        },
+                        shape = shape
+                    )
+                    .combinedClickable(
+                        enabled = !state.isBusyDownloading,
+                        onClick = {
+                            when {
+                                state.isSelectionMode && isBook -> onToggleFlag(key)
+                                state.isSelectionMode -> Unit
+                                isBook -> onOpenBookDetail(key, entry)
+                                navHref != null -> onNavigateFolder(navHref, displayTitle)
+                            }
+                        },
+                        onLongClick = {
+                            if (isBook && !state.isSelectionMode) {
+                                onStartSelection(key)
+                            }
+                        }
+                    )
+                    .padding(horizontal = 12.dp, vertical = 10.dp)
+            ) {
+                if (isBook) {
+                    BookFlagBox(
+                        isSelected = isSelected,
+                        isDownloaded = isDownloaded,
+                        accent = accent,
+                        fgSecondary = fgSecondary,
+                        bg = bg,
+                        onClick = {
+                            if (!state.isBusyDownloading) onToggleFlag(key)
+                        }
+                    )
+                }
+
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 10.dp)
+                ) {
+                    Text(
+                        text = displayTitle,
+                        color = if (state.isSelectionMode && !isBook) fgSecondary else fg,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+
+                    if (entry.authors.isNotEmpty()) {
+                        Text(
+                            text = entry.authors.joinToString(", "),
+                            color = fgSecondary,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    if (failure != null) {
+                        Spacer(Modifier.height(3.dp))
+                        Text(
+                            text = stringResource(R.string.opds_status_error, failure.reason),
+                            color = ERROR_COLOR,
+                            fontSize = 12.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    } else {
+                        val summaryText = remember(entry.summary) { cleanHtmlSummary(entry.summary, singleLine = true) }
+                        if (summaryText != null) {
+                            Spacer(Modifier.height(3.dp))
+                            Text(
+                                text = summaryText,
+                                color = fgSecondary.copy(alpha = 0.85f),
+                                fontSize = 12.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+
+                when {
+                    isDownloadingThis -> {
+                        CircularProgressIndicator(
+                            color = accent,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                    isBook && !state.isSelectionMode -> {
+                        Column(
+                            horizontalAlignment = Alignment.End,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable(enabled = !state.isBusyDownloading) {
+                                    if (isDownloaded && failure == null) {
+                                        onDownloadedBookAction(entry, key)
+                                    } else {
+                                        onDownloadSingle(entry, key)
+                                    }
+                                }
+                                .padding(horizontal = 6.dp, vertical = 4.dp)
+                        ) {
+                            preferredLink?.let { link ->
+                                Text(
+                                    text = BookDownloader.formatBadge(link),
+                                    color = if (isDownloaded) DOWNLOADED_COLOR else fgSecondary,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                            Text(
+                                text = stringResource(
+                                    when {
+                                        failure != null -> R.string.action_retry
+                                        isDownloaded -> R.string.opds_downloaded
+                                        else -> R.string.opds_download
+                                    }
+                                ),
+                                color = when {
+                                    failure != null -> ERROR_COLOR
+                                    isDownloaded -> DOWNLOADED_COLOR
+                                    else -> accent
+                                },
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                    isFolder && !state.isSelectionMode -> {
+                        Text(
+                            text = "›",
+                            color = accent,
+                            fontSize = 22.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 4.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        feed.nextPageUrl?.let { nextUrl ->
+            item(key = "next_page_footer") {
+                val nextLabel = stringResource(R.string.opds_next_page)
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 8.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = nextLabel,
+                        color = accent,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .border(1.dp, accent.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
+                            .clickable(enabled = !state.isBusyDownloading) { onNavigateFolder(nextUrl, nextLabel) }
+                            .padding(horizontal = 20.dp, vertical = 10.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun OpdsBookDetailView(
+    entryKey: String,
+    entry: OpdsEntry,
+    state: OpdsUiState,
+    ctx: PluginScreenContext,
+    bg: Color,
+    fg: Color,
+    fgSecondary: Color,
+    accent: Color,
+    onDownload: (OpdsLink) -> Unit,
+    onRead: () -> Unit,
+    onDelete: () -> Unit,
+    onOpenRelated: (OpdsLink) -> Unit
+) {
+    val defaultLink = remember(entry) { BookDownloader.pickBestLink(entry, ctx.host) }
+    var selectedLink by remember(entryKey) { mutableStateOf(defaultLink) }
+    val isDownloading = state.downloadingEntryId == entryKey
+    val isDownloaded = entryKey in state.downloadedEntryKeys
+    val failure = state.failedDownloads.firstOrNull { it.entryKey == entryKey }
+
+    var coverBitmap by remember(entry.coverUrl) { mutableStateOf<ImageBitmap?>(null) }
+    LaunchedEffect(entry.coverUrl) {
+        val url = entry.coverUrl ?: return@LaunchedEffect
+        coverBitmap = loadCoverBitmap(url)
+    }
+
+    Column(
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(bottom = 24.dp)
+    ) {
+        // 1. Кнопка «Скачать» (или «Читать» / «Удалить» для уже скачанной книги)
+        val activeLink = selectedLink ?: defaultLink
+        if (isDownloaded && failure == null && !isDownloading) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(DOWNLOADED_COLOR)
+                        .clickable(enabled = !state.isBusyDownloading, onClick = onRead)
+                        .padding(horizontal = 16.dp, vertical = 14.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.action_read),
+                        color = bg,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(ERROR_COLOR.copy(alpha = 0.16f))
+                        .border(1.dp, ERROR_COLOR.copy(alpha = 0.6f), RoundedCornerShape(10.dp))
+                        .clickable(enabled = !state.isBusyDownloading, onClick = onDelete)
+                        .padding(horizontal = 18.dp, vertical = 14.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.action_delete),
+                        color = ERROR_COLOR,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+        } else if (activeLink != null) {
+            val buttonLabel = when {
+                isDownloading -> stringResource(R.string.opds_downloading)
+                failure != null -> "${stringResource(R.string.action_retry)} (${BookDownloader.formatBadge(activeLink)})"
+                else -> "${stringResource(R.string.opds_download)} (${BookDownloader.formatBadge(activeLink)})"
+            }
+            val buttonBg = when {
+                isDownloading -> fg.copy(alpha = 0.14f)
+                failure != null -> ERROR_COLOR
+                else -> accent
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(buttonBg)
+                    .clickable(enabled = !state.isBusyDownloading) { onDownload(activeLink) }
+                    .padding(horizontal = 16.dp, vertical = 14.dp)
+            ) {
+                if (isDownloading) {
+                    CircularProgressIndicator(
+                        color = accent,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier
+                            .padding(end = 10.dp)
+                            .size(18.dp)
+                    )
+                }
+                Text(
+                    text = buttonLabel,
+                    color = if (isDownloading) fg else bg,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+
+            if (entry.acquisitionLinks.size > 1) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    entry.acquisitionLinks.forEach { link ->
+                        val chosen = link.href == activeLink.href
+                        val chipShape = RoundedCornerShape(6.dp)
+                        Text(
+                            text = BookDownloader.formatBadge(link),
+                            color = if (chosen) accent else fgSecondary,
+                            fontSize = 12.sp,
+                            fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal,
+                            modifier = Modifier
+                                .clip(chipShape)
+                                .background(if (chosen) accent.copy(alpha = 0.16f) else fg.copy(alpha = 0.06f))
+                                .border(1.dp, if (chosen) accent else fg.copy(alpha = 0.15f), chipShape)
+                                .clickable { selectedLink = link }
+                                .padding(horizontal = 10.dp, vertical = 5.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        if (failure != null) {
+            Text(
+                text = stringResource(R.string.opds_status_error, failure.reason),
+                color = ERROR_COLOR,
+                fontSize = 13.sp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(ERROR_COLOR.copy(alpha = 0.12f))
+                    .border(1.dp, ERROR_COLOR.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
+            )
+        }
+
+        // 2. Большая обложка
+        coverBitmap?.let { bmp ->
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 4.dp)
+            ) {
+                Image(
+                    bitmap = bmp,
+                    contentDescription = entry.title,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .fillMaxWidth(0.72f)
+                        .heightIn(max = 380.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .border(1.dp, fg.copy(alpha = 0.15f), RoundedCornerShape(10.dp))
+                )
+            }
+        }
+
+        // 3. Наличествующее инфо — подряд
+        Text(
+            text = entry.title.ifBlank { stringResource(R.string.opds_untitled) },
+            color = fg,
+            fontSize = 20.sp,
+            fontWeight = FontWeight.SemiBold
+        )
+
+        if (entry.authors.isNotEmpty()) {
+            DetailMetaRow(
+                label = stringResource(R.string.opds_book_authors),
+                value = entry.authors.joinToString(", "),
+                fg = fg,
+                fgSecondary = fgSecondary
+            )
+        }
+        if (entry.categories.isNotEmpty()) {
+            DetailMetaRow(
+                label = stringResource(R.string.opds_book_genres),
+                value = entry.categories.joinToString(", "),
+                fg = fg,
+                fgSecondary = fgSecondary
+            )
+        }
+        entry.language?.let { lang ->
+            DetailMetaRow(
+                label = stringResource(R.string.opds_book_language),
+                value = lang,
+                fg = fg,
+                fgSecondary = fgSecondary
+            )
+        }
+        entry.issued?.let { issued ->
+            DetailMetaRow(
+                label = stringResource(R.string.opds_book_issued),
+                value = issued,
+                fg = fg,
+                fgSecondary = fgSecondary
+            )
+        }
+        if (entry.acquisitionLinks.isNotEmpty()) {
+            DetailMetaRow(
+                label = stringResource(R.string.opds_book_format),
+                value = entry.acquisitionLinks.map { BookDownloader.formatBadge(it) }.distinct().joinToString(", "),
+                fg = fg,
+                fgSecondary = fgSecondary
+            )
+        }
+
+        val fullDescription = remember(entry.summary) { cleanHtmlSummary(entry.summary, singleLine = false) }
+        if (fullDescription != null) {
+            HorizontalDivider(color = fg.copy(alpha = 0.12f))
+            Text(
+                text = stringResource(R.string.opds_book_description),
+                color = accent,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = fullDescription,
+                color = fg.copy(alpha = 0.9f),
+                fontSize = 14.sp,
+                lineHeight = 20.sp
+            )
+        }
+
+        // 4. Ссылки на автора и на все книги серии
+        if (entry.relatedLinks.isNotEmpty()) {
+            HorizontalDivider(color = fg.copy(alpha = 0.12f))
+            Text(
+                text = stringResource(R.string.opds_book_links),
+                color = accent,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            entry.relatedLinks.forEach { link ->
+                val shape = RoundedCornerShape(8.dp)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(shape)
+                        .background(fg.copy(alpha = 0.06f))
+                        .border(1.dp, fg.copy(alpha = 0.12f), shape)
+                        .clickable { onOpenRelated(link) }
+                        .padding(horizontal = 12.dp, vertical = 12.dp)
+                ) {
+                    Text(
+                        text = link.title?.ifBlank { null } ?: link.href,
+                        color = fg,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 8.dp)
+                    )
+                    Text(
+                        text = "›",
+                        color = accent,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DetailMetaRow(
+    label: String,
+    value: String,
+    fg: Color,
+    fgSecondary: Color
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(
+            text = label,
+            color = fgSecondary,
+            fontSize = 12.sp
+        )
+        Text(
+            text = value,
+            color = fg,
+            fontSize = 14.sp
+        )
+    }
+}
+
+private suspend fun loadCoverBitmap(url: String): ImageBitmap? = withContext(Dispatchers.IO) {
+    runCatching {
+        val conn = (URI.create(url).toURL().openConnection() as HttpURLConnection).apply {
+            connectTimeout = 15_000
+            readTimeout = 30_000
+            instanceFollowRedirects = true
+            setRequestProperty("User-Agent", "MoReader/1.0")
+        }
+        try {
+            if (conn.responseCode !in 200..299) return@runCatching null
+            val bytes = conn.inputStream?.use { it.readBytes() } ?: return@runCatching null
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+        } finally {
+            conn.disconnect()
+        }
+    }.getOrNull()
+}
+
+private fun cleanHtmlSummary(raw: String?, singleLine: Boolean): String? {
+    if (raw.isNullOrBlank()) return null
+    val withBreaks = if (singleLine) {
+        raw.replace(Regex("<[^>]+>"), " ")
+    } else {
+        raw
+            .replace(Regex("(?i)<br\\s*/?>"), "\n")
+            .replace(Regex("(?i)</p>"), "\n\n")
+            .replace(Regex("<[^>]+>"), "")
+    }
+    val decoded = withBreaks
+        .replace("&quot;", "\"")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&nbsp;", " ")
+    return if (singleLine) {
+        decoded.replace(Regex("\\s+"), " ").trim().ifBlank { null }
+    } else {
+        decoded.replace(Regex("[ \\t]+"), " ").replace(Regex("\\n{3,}"), "\n\n").trim().ifBlank { null }
+    }
+}
+
+private fun extractSeriesHint(entry: OpdsEntry): Pair<String?, String?> {
+    val summary = cleanHtmlSummary(entry.summary, singleLine = false)
+    if (summary != null) {
+        val match = Regex("(?im)^\\s*(?:Серия|Серія|Series)\\s*:\\s*(.+?)(?:\\s*#\\s*(\\d+(?:[.,]\\d+)?))?\\s*$")
+            .find(summary)
+        if (match != null) {
+            val seriesName = match.groupValues[1].trim().ifBlank { null }
+            val index = match.groupValues.getOrNull(2)?.trim()?.ifBlank { null }
+            if (seriesName != null) return seriesName to index
+        }
+    }
+
+    val seqLinkTitle = entry.relatedLinks
+        .firstOrNull {
+            it.href.contains("sequence", ignoreCase = true) ||
+                it.title?.contains("серии", ignoreCase = true) == true ||
+                it.title?.contains("серії", ignoreCase = true) == true
+        }
+        ?.title
+    if (!seqLinkTitle.isNullOrBlank()) {
+        val quoted = Regex("[\"«](.+?)[\"»]").find(seqLinkTitle)?.groupValues?.getOrNull(1)?.trim()
+        if (!quoted.isNullOrBlank()) return quoted to null
+    }
+
+    return null to null
+}
+
+@Composable
+private fun FailedDownloadsBanner(
+    failures: List<FailedDownload>,
+    statusMessage: String?,
+    expanded: Boolean,
+    isBusy: Boolean,
+    fg: Color,
+    fgSecondary: Color,
+    accent: Color,
+    onToggleExpanded: () -> Unit,
+    onRetryAll: () -> Unit,
+    onRetrySingle: (FailedDownload) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val shape = RoundedCornerShape(8.dp)
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 8.dp)
+            .clip(shape)
+            .background(ERROR_COLOR.copy(alpha = 0.12f))
+            .border(1.dp, ERROR_COLOR.copy(alpha = 0.45f), shape)
+            .padding(horizontal = 12.dp, vertical = 10.dp)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text(
+                text = statusMessage ?: stringResource(R.string.opds_failed_summary, failures.size),
+                color = fg,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 8.dp)
+            )
+            Text(
+                text = "✕",
+                color = fgSecondary,
+                fontSize = 14.sp,
+                modifier = Modifier
+                    .clickable(enabled = !isBusy, onClick = onDismiss)
+                    .padding(4.dp)
+            )
+        }
+
+        Spacer(Modifier.height(6.dp))
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text(
+                text = stringResource(R.string.opds_retry_failed, failures.size),
+                color = if (isBusy) fgSecondary else accent,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(accent.copy(alpha = if (isBusy) 0.06f else 0.16f))
+                    .clickable(enabled = !isBusy, onClick = onRetryAll)
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
+            )
+
+            Text(
+                text = if (expanded) {
+                    "${stringResource(R.string.opds_hide_details)} ▴"
+                } else {
+                    "${stringResource(R.string.opds_show_details)} ▾"
+                },
+                color = fg.copy(alpha = 0.85f),
+                fontSize = 13.sp,
+                modifier = Modifier
+                    .clickable(onClick = onToggleExpanded)
+                    .padding(horizontal = 6.dp, vertical = 6.dp)
+            )
+        }
+
+        if (expanded) {
+            HorizontalDivider(
+                color = ERROR_COLOR.copy(alpha = 0.25f),
+                modifier = Modifier.padding(vertical = 8.dp)
+            )
+            Column(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 220.dp)
+                    .verticalScroll(rememberScrollState())
+            ) {
+                failures.forEach { item ->
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 8.dp)
+                        ) {
+                            Text(
+                                text = item.entry.title.ifBlank { stringResource(R.string.opds_untitled) },
+                                color = fg,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = item.reason,
+                                color = ERROR_COLOR,
+                                fontSize = 12.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Text(
+                            text = "↻",
+                            color = if (isBusy) fgSecondary else accent,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier
+                                .clickable(enabled = !isBusy) { onRetrySingle(item) }
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OpdsCatalogList(
+    catalogs: List<OpdsCatalog>,
+    fg: Color,
+    fgSecondary: Color,
+    accent: Color,
+    onOpen: (OpdsCatalog) -> Unit,
+    onEdit: (OpdsCatalog) -> Unit,
+    onDelete: (OpdsCatalog) -> Unit
+) {
+    if (catalogs.isEmpty()) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(24.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = stringResource(R.string.opds_empty_catalogs),
+                color = fgSecondary,
+                fontSize = 15.sp
+            )
+        }
+        return
+    }
+
+    LazyColumn(
+        contentPadding = PaddingValues(vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = Modifier.fillMaxSize()
+    ) {
+        items(catalogs, key = { it.id }) { catalog ->
+            val shape = RoundedCornerShape(8.dp)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(shape)
+                    .background(fg.copy(alpha = 0.06f))
+                    .border(1.dp, fg.copy(alpha = 0.12f), shape)
+                    .clickable { onOpen(catalog) }
+                    .padding(horizontal = 14.dp, vertical = 12.dp)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 12.dp)
+                ) {
+                    Text(
+                        text = catalog.name,
+                        color = fg,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = catalog.url,
+                        color = fgSecondary,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text(
+                        text = "✎",
+                        color = accent,
+                        fontSize = 18.sp,
+                        modifier = Modifier
+                            .clickable { onEdit(catalog) }
+                            .padding(4.dp)
+                    )
+                    Text(
+                        text = "✕",
+                        color = fgSecondary,
+                        fontSize = 16.sp,
+                        modifier = Modifier
+                            .clickable { onDelete(catalog) }
+                            .padding(4.dp)
+                    )
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,145 @@
+package com.moreader
+
+import android.content.Context
+import com.moreader.core.AppSettings
+import com.moreader.core.AppearanceSettings
+import com.moreader.core.LibrarySettings
+import com.moreader.core.LibrarySortBy
+import com.moreader.core.LibraryViewMode
+import com.moreader.core.NotificationSettings
+import com.moreader.core.OpdsCatalog
+import com.moreader.core.SettingsStore
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+
+class JsonSettingsStore(context: Context) : SettingsStore {
+
+    private val file = File(context.filesDir, "settings.json")
+
+    override fun load(): AppSettings {
+        if (!file.exists()) return AppSettings()
+        return runCatching { fromJson(file.readText()) }.getOrElse { AppSettings() }
+    }
+
+    override fun save(settings: AppSettings) {
+        file.writeText(toJson(settings))
+    }
+
+    override fun exportJson(): String = toJson(load())
+
+    override fun importJson(json: String): AppSettings {
+        val parsed = fromJson(json)
+        save(parsed)
+        return parsed
+    }
+
+    private fun toJson(s: AppSettings): String {
+        val root = JSONObject()
+        root.put("schemaVersion", 2)
+
+        root.put("appearance", JSONObject().apply {
+            put("languageTag", s.appearance.languageTag)
+            put("themeId", s.appearance.themeId)
+            put("useSystemTheme", s.appearance.useSystemTheme)
+            put("showStatusBar", s.appearance.showStatusBar)
+            put("showActionBar", s.appearance.showActionBar)
+            put("brightnessSwipeEnabled", s.appearance.brightnessSwipeEnabled)
+            put("keepScreenOn", s.appearance.keepScreenOn)
+        })
+
+        root.put("library", JSONObject().apply {
+            put("scanOnStartup", s.library.scanOnStartup)
+            put("scanDirectories", JSONArray(s.library.scanDirectories))
+            put("showProgress", s.library.showProgress)
+            put("viewMode", s.library.viewMode.name)
+            put("gridColumns", s.library.gridColumns.coerceIn(2, 5))
+            put("defaultSort", s.library.defaultSort.name)
+            put("opdsCatalogs", JSONArray().apply {
+                s.library.opdsCatalogs.forEach { cat ->
+                    put(JSONObject().apply {
+                        put("id", cat.id)
+                        put("name", cat.name)
+                        put("url", cat.url)
+                    })
+                }
+            })
+        })
+
+        root.put("notifications", JSONObject().apply {
+            put("hideAll", s.notifications.hideAll)
+            put("showSyncMessages", s.notifications.showSyncMessages)
+            put("showDownloadMessages", s.notifications.showDownloadMessages)
+            put("showErrorMessages", s.notifications.showErrorMessages)
+            put("showPermissionPrompts", s.notifications.showPermissionPrompts)
+        })
+
+        root.put("plugins", JSONObject().apply {
+            s.pluginValues.forEach { (pluginId, map) ->
+                put(pluginId, JSONObject(map))
+            }
+        })
+
+        return root.toString(2)
+    }
+
+    private fun fromJson(raw: String): AppSettings {
+        val root = JSONObject(raw)
+        val defA = AppearanceSettings()
+        val defL = LibrarySettings()
+        val defN = NotificationSettings()
+
+        val aObj = root.optJSONObject("appearance")
+        val appearance = if (aObj == null) defA else AppearanceSettings(
+            languageTag = aObj.optString("languageTag", defA.languageTag),
+            themeId = aObj.optString("themeId", defA.themeId),
+            useSystemTheme = aObj.optBoolean("useSystemTheme", defA.useSystemTheme),
+            showStatusBar = aObj.optBoolean("showStatusBar", defA.showStatusBar),
+            showActionBar = aObj.optBoolean("showActionBar", defA.showActionBar),
+            brightnessSwipeEnabled = aObj.optBoolean("brightnessSwipeEnabled", defA.brightnessSwipeEnabled),
+            keepScreenOn = aObj.optBoolean("keepScreenOn", defA.keepScreenOn)
+        )
+
+        val lObj = root.optJSONObject("library")
+        val library = if (lObj == null) defL else LibrarySettings(
+            scanOnStartup = lObj.optBoolean("scanOnStartup", defL.scanOnStartup),
+            scanDirectories = lObj.optJSONArray("scanDirectories")?.let { arr ->
+                (0 until arr.length())
+                    .map { arr.getString(it) }
+                    .map { if (it.equals("Downloads", ignoreCase = true)) "Download" else it }
+                    .distinct()
+            } ?: defL.scanDirectories,
+            showProgress = lObj.optBoolean("showProgress", defL.showProgress),
+            viewMode = runCatching { LibraryViewMode.valueOf(lObj.optString("viewMode")) }.getOrDefault(defL.viewMode),
+            gridColumns = lObj.optInt("gridColumns", defL.gridColumns).coerceIn(2, 5),
+            defaultSort = runCatching { LibrarySortBy.valueOf(lObj.optString("defaultSort")) }.getOrDefault(defL.defaultSort),
+            opdsCatalogs = lObj.optJSONArray("opdsCatalogs")?.let { arr ->
+                (0 until arr.length()).mapNotNull { i ->
+                    val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                    OpdsCatalog(o.optString("id"), o.optString("name"), o.optString("url"))
+                }
+            } ?: defL.opdsCatalogs
+        )
+
+        val nObj = root.optJSONObject("notifications")
+        val notifications = if (nObj == null) defN else NotificationSettings(
+            hideAll = nObj.optBoolean("hideAll", defN.hideAll),
+            showSyncMessages = nObj.optBoolean("showSyncMessages", defN.showSyncMessages),
+            showDownloadMessages = nObj.optBoolean("showDownloadMessages", defN.showDownloadMessages),
+            showErrorMessages = nObj.optBoolean("showErrorMessages", defN.showErrorMessages),
+            showPermissionPrompts = nObj.optBoolean("showPermissionPrompts", defN.showPermissionPrompts)
+        )
+
+        val plugins = mutableMapOf<String, Map<String, String>>()
+        root.optJSONObject("plugins")?.let { pObj ->
+            pObj.keys().forEach { pluginId ->
+                val mapObj = pObj.optJSONObject(pluginId) ?: return@forEach
+                val map = mutableMapOf<String, String>()
+                mapObj.keys().forEach { k -> map[k] = mapObj.optString(k) }
+                plugins[pluginId] = map
+            }
+        }
+
+        return AppSettings(appearance, library, notifications, plugins)
+    }
+}
