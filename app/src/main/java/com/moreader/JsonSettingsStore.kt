@@ -8,7 +8,9 @@ import com.moreader.core.LibrarySortBy
 import com.moreader.core.LibraryViewMode
 import com.moreader.core.NotificationSettings
 import com.moreader.core.OpdsCatalog
+import com.moreader.core.OpdsProxyType
 import com.moreader.core.SettingsStore
+import com.moreader.core.TorProxySettings
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -66,8 +68,15 @@ class JsonSettingsStore(context: Context) : SettingsStore {
                         put("id", cat.id)
                         put("name", cat.name)
                         put("url", cat.url)
+                        if (cat.torUrl.isNotBlank()) put("torUrl", cat.torUrl)
+                        if (cat.useTor) put("useTor", true)
                     })
                 }
+            })
+            put("torProxy", JSONObject().apply {
+                put("type", s.library.torProxy.type.name)
+                put("host", s.library.torProxy.host)
+                put("port", s.library.torProxy.port)
             })
         })
 
@@ -139,9 +148,23 @@ class JsonSettingsStore(context: Context) : SettingsStore {
             opdsCatalogs = lObj.optJSONArray("opdsCatalogs")?.let { arr ->
                 (0 until arr.length()).mapNotNull { i ->
                     val o = arr.optJSONObject(i) ?: return@mapNotNull null
-                    OpdsCatalog(o.optString("id"), o.optString("name"), o.optString("url"))
+                    OpdsCatalog(
+                        id = o.optString("id"),
+                        name = o.optString("name"),
+                        url = o.optString("url"),
+                        torUrl = o.optString("torUrl", ""),
+                        useTor = o.optBoolean("useTor", false)
+                    )
                 }
-            } ?: defL.opdsCatalogs
+            } ?: defL.opdsCatalogs,
+            torProxy = lObj.optJSONObject("torProxy")?.let { tp ->
+                val defTp = defL.torProxy
+                TorProxySettings(
+                    type = runCatching { OpdsProxyType.valueOf(tp.optString("type")) }.getOrDefault(defTp.type),
+                    host = tp.optString("host", defTp.host).trim().ifBlank { defTp.host },
+                    port = tp.optInt("port", defTp.port).coerceIn(1, 65535)
+                )
+            } ?: defL.torProxy
         )
 
         val nObj = root.optJSONObject("notifications")

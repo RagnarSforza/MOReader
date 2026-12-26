@@ -14,6 +14,7 @@ import com.moreader.core.OpdsLink
 import com.moreader.core.PluginHost
 import com.moreader.core.ReaderErrorCode
 import com.moreader.core.ReaderException
+import com.moreader.core.TorProxySettings
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -51,12 +52,13 @@ object BookDownloader {
         host: PluginHost,
         entry: OpdsEntry,
         scanDirectories: List<String>,
-        explicitLink: OpdsLink? = null
+        explicitLink: OpdsLink? = null,
+        proxy: TorProxySettings? = null
     ): Result<SavedBookResult> = withContext(Dispatchers.IO) {
         try {
             val link = explicitLink ?: pickBestLink(entry, host)
                 ?: throw ReaderException(ReaderErrorCode.NO_DOWNLOAD_LINK)
-            val bytes = catalogPlugin.downloadBook(link.href)
+            val bytes = catalogPlugin.downloadBook(link.href, proxy)
             if (bytes.isEmpty()) throw ReaderException(ReaderErrorCode.EMPTY_FILE)
 
             val ext = inferExtension(link) ?: "bin"

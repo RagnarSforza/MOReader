@@ -22,11 +22,14 @@ import com.moreader.core.OpdsCatalog
 import com.moreader.core.OpdsEntry
 import com.moreader.core.OpdsFeed
 import com.moreader.core.OpdsLink
+import com.moreader.core.OpdsProxyType
+import com.moreader.core.OpdsSearchLink
 import com.moreader.core.PluginContext
 import com.moreader.core.PluginHost
 import com.moreader.core.ReaderErrorCode
 import com.moreader.core.ReaderException
 import com.moreader.core.ReaderPlugin
+import com.moreader.core.TorProxySettings
 import com.moreader.plugin.parser.fb2.Fb2Plugin
 import com.moreader.plugin.theme.defaultdark.DefaultDarkThemePlugin
 import org.junit.After
@@ -656,5 +659,356 @@ class OpdsFunctionalTest {
         composeRule.onNodeWithText("Page One Book").assertIsDisplayed()
         assertEquals(page1FetchesBefore, fetchCounts[page1Url] ?: 0)
         assertEquals(page2FetchesBefore, fetchCounts[page2Url] ?: 0)
+    }
+
+    @Test
+    fun hidesSearchWhenUnsupportedAndSupportsMultiSearchSelection() {
+        val noSearchRoot = "https://fake.opds/$testPrefix/nosearch"
+        val multiSearchRoot = "https://fake.opds/$testPrefix/multisearch"
+        val booksSearchUrl = "https://fake.opds/$testPrefix/search/books?q=dune"
+        val authorsSearchUrl = "https://fake.opds/$testPrefix/search/authors?q=dune"
+        val groupAllUrl = "https://fake.opds/$testPrefix/group/popular"
+
+        val noSearchFeed = OpdsFeed(
+            title = "Plain Catalog",
+            url = noSearchRoot,
+            entries = listOf(
+                OpdsEntry(
+                    id = "$testPrefix:plain_1",
+                    title = "Plain Folder",
+                    authors = emptyList(),
+                    summary = null,
+                    navHref = groupAllUrl,
+                    acquisitionLinks = emptyList()
+                )
+            ),
+            searchLinks = emptyList()
+        )
+
+        val multiSearchFeed = OpdsFeed(
+            title = "OPDS 2.0 Catalog",
+            url = multiSearchRoot,
+            entries = listOf(
+                OpdsEntry(
+                    id = "$testPrefix:grp_1",
+                    title = "Grouped Book",
+                    authors = listOf("Frank Herbert"),
+                    summary = null,
+                    navHref = null,
+                    acquisitionLinks = listOf(OpdsLink("https://fake.opds/g1.fb2", "http://opds-spec.org/acquisition", "application/fb2+xml")),
+                    groupTitle = "Most Popular",
+                    groupHref = groupAllUrl
+                )
+            ),
+            searchLinks = listOf(
+                OpdsSearchLink(
+                    href = "https://fake.opds/$testPrefix/osd.xml",
+                    type = "application/opensearchdescription+xml",
+                    isOpenSearchDescription = true
+                )
+            )
+        )
+
+        val resolvedEndpoints = listOf(
+            OpdsSearchLink(
+                href = "https://fake.opds/$testPrefix/search/books{?q}",
+                type = "application/opds+json",
+                title = "Search Books",
+                isTemplated = true
+            ),
+            OpdsSearchLink(
+                href = "https://fake.opds/$testPrefix/search/authors{?q}",
+                type = "application/opds+json",
+                title = "Search Authors",
+                isTemplated = true
+            )
+        )
+
+        val booksResultFeed = OpdsFeed(
+            title = "Books Result",
+            url = booksSearchUrl,
+            entries = listOf(
+                OpdsEntry(
+                    id = "$testPrefix:res_book",
+                    title = "Dune Messiah",
+                    authors = listOf("Frank Herbert"),
+                    summary = null,
+                    navHref = null,
+                    acquisitionLinks = listOf(OpdsLink("https://fake.opds/dune.fb2", "http://opds-spec.org/acquisition", "application/fb2+xml"))
+                )
+            )
+        )
+        val authorsResultFeed = OpdsFeed(
+            title = "Authors Result",
+            url = authorsSearchUrl,
+            entries = listOf(
+                OpdsEntry(
+                    id = "$testPrefix:res_author",
+                    title = "Author Match: Dune",
+                    authors = emptyList(),
+                    summary = null,
+                    navHref = groupAllUrl,
+                    acquisitionLinks = emptyList()
+                )
+            )
+        )
+        val popularAllFeed = OpdsFeed(
+            title = "Most Popular",
+            url = groupAllUrl,
+            entries = listOf(
+                OpdsEntry(
+                    id = "$testPrefix:pop_1",
+                    title = "Popular All Item",
+                    authors = emptyList(),
+                    summary = null,
+                    navHref = null,
+                    acquisitionLinks = listOf(OpdsLink("https://fake.opds/pop.fb2", "http://opds-spec.org/acquisition", "application/fb2+xml"))
+                )
+            )
+        )
+
+        val searchPlugin = object : ReaderPlugin, CatalogPlugin, NavigablePlugin {
+            override val id = "plugin.catalog.search"
+            override val name = "Search OPDS"
+            override val version = "1.0"
+            override val routeId = "opds"
+            override val menuTitleKey = "menu_opds"
+            override fun onLoad(context: PluginContext) = context.registerCatalog(this)
+            override suspend fun fetchFeed(url: String): OpdsFeed = when (url) {
+                noSearchRoot -> noSearchFeed
+                multiSearchRoot -> multiSearchFeed
+                booksSearchUrl -> booksResultFeed
+                authorsSearchUrl -> authorsResultFeed
+                groupAllUrl -> popularAllFeed
+                else -> throw ReaderException(ReaderErrorCode.HTTP_ERROR, listOf("404"))
+            }
+            override suspend fun resolveSearchLinks(searchLinks: List<OpdsSearchLink>): List<OpdsSearchLink> =
+                if (searchLinks.any { it.isOpenSearchDescription }) resolvedEndpoints else searchLinks
+            override suspend fun downloadBook(url: String): ByteArray = ByteArray(0)
+        }
+
+        val host = PluginHost().apply {
+            loadPlugin(Fb2Plugin())
+            loadPlugin(searchPlugin)
+        }
+        val settings = AppSettings(
+            library = LibrarySettings(
+                scanDirectories = emptyList(),
+                opdsCatalogs = listOf(
+                    OpdsCatalog("cat_plain", "Plain Catalog", noSearchRoot),
+                    OpdsCatalog("cat_search", "OPDS 2.0 Catalog", multiSearchRoot)
+                )
+            )
+        )
+        val stateStore = PluginStateStore()
+        val res = composeRule.activity
+        val searchLabel = res.getString(R.string.opds_search)
+        val searchPlaceholder = res.getString(R.string.opds_search_placeholder)
+        val findLabel = res.getString(R.string.opds_search_action)
+        val seeAllLabel = "${res.getString(R.string.opds_group_see_all)} →"
+
+        composeRule.setContent {
+            OpdsScreen(
+                PluginScreenContext(
+                    host = host,
+                    plugin = searchPlugin,
+                    registry = PluginScreenRegistry(),
+                    settings = settings,
+                    tokens = darkTokens,
+                    stateStore = stateStore,
+                    currentRoute = AppRoute.Plugin("opds"),
+                    onSettingsChange = {},
+                    onNavigate = {},
+                    onBackToShelf = {},
+                    onOpenBook = {},
+                    onBookFileAdded = { _, _, _ -> },
+                    onBookFileRemoved = {}
+                )
+            )
+        }
+
+        // 1. Catalog without search links must NOT show Search button
+        composeRule.onNodeWithText("Plain Catalog").performClick()
+        waitForText("Plain Folder")
+        assertEquals(0, composeRule.onAllNodesWithText(searchLabel).fetchSemanticsNodes().size)
+
+        // Go back to catalogs list
+        composeRule.onNodeWithText("←").performClick()
+        waitForText("OPDS 2.0 Catalog")
+
+        // 2. Open OPDS 2.0 catalog -> group header & "See all" appear, Search button appears
+        composeRule.onNodeWithText("OPDS 2.0 Catalog").performClick()
+        waitForText("Grouped Book")
+        composeRule.onNodeWithText("Most Popular").assertIsDisplayed()
+        composeRule.onNodeWithText(seeAllLabel).assertIsDisplayed()
+        composeRule.onNodeWithText(searchLabel).assertIsDisplayed()
+
+        // 3. Open Search bar -> both distinct search endpoints appear as chips
+        composeRule.onNodeWithText(searchLabel).performClick()
+        waitForText("Search Books")
+        composeRule.onNodeWithText("Search Authors").assertIsDisplayed()
+
+        // Select second search endpoint ("Search Authors"), enter query, submit
+        composeRule.onNodeWithText("Search Authors").performClick()
+        composeRule.onNodeWithText(searchPlaceholder).performTextInput("dune")
+        composeRule.onNodeWithText(findLabel).performClick()
+        waitForText("Author Match: Dune")
+
+        // 4. Open Search again from results (catalog-level search links stay available), switch to "Search Books"
+        composeRule.onNodeWithText(searchLabel).performClick()
+        waitForText("Search Books")
+        composeRule.onNodeWithText("Search Books").performClick()
+        composeRule.onNodeWithText(findLabel).performClick()
+        waitForText("Dune Messiah")
+
+        // 5. Return to root via breadcrumb and click group "See all"
+        composeRule.onNodeWithText("OPDS 2.0 Catalog").performClick()
+        waitForText("Grouped Book")
+        composeRule.onNodeWithText(seeAllLabel).performClick()
+        waitForText("Popular All Item")
+    }
+
+    @Test
+    fun probeOpdsBytesSupportsBothAtomXmlAndOpds2Json() {
+        val xmlBytes = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <feed xmlns="http://www.w3.org/2005/Atom">
+              <title>Atom Test Catalog</title>
+            </feed>
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+        assertEquals(
+            "Atom Test Catalog",
+            probeOpdsBytes(xmlBytes, "application/atom+xml", "https://example.org/opds")
+        )
+
+        val jsonBytes = """
+            {
+              "metadata": {"title": "Project Gutenberg"},
+              "links": [{"rel": "search", "href": "https://www.gutenberg.org/opds/search{?query}", "templated": true}],
+              "groups": []
+            }
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+        assertEquals(
+            "Project Gutenberg",
+            probeOpdsBytes(jsonBytes, "application/opds+json", "https://www.gutenberg.org/opds/")
+        )
+
+        val ctx = composeRule.activity
+        assertEquals(
+            ctx.getString(R.string.err_insecure_http),
+            ErrorLocalizer.format(ctx, java.io.IOException("Cleartext HTTP traffic to flibusta.is not permitted"))
+        )
+        assertEquals(
+            ctx.getString(R.string.err_tor_proxy_unavailable, "127.0.0.1:9050"),
+            ErrorLocalizer.format(ctx, ReaderException(ReaderErrorCode.TOR_PROXY_UNAVAILABLE, listOf("127.0.0.1:9050")))
+        )
+        assertEquals("http://example.onion/opds", normalizeOpdsUrl("example.onion/opds", isTorUrl = true))
+        assertEquals("https://example.org/opds", normalizeOpdsUrl("example.org/opds", isTorUrl = false))
+    }
+
+    @Test
+    fun torToggleRoutesCatalogThroughOrbotProxyAndProxyDialogSavesSettings() {
+        val regularUrl = "https://clearnet.example/$testPrefix/opds"
+        val onionUrl = "http://sampleonion1234.onion/$testPrefix/opds"
+        val fetchLog = CopyOnWriteArrayList<Pair<String, TorProxySettings?>>()
+
+        val torAwarePlugin = object : ReaderPlugin, CatalogPlugin, NavigablePlugin {
+            override val id = "plugin.catalog.tor"
+            override val name = "Tor OPDS"
+            override val version = "1.0"
+            override val routeId = "opds"
+            override val menuTitleKey = "menu_opds"
+            override fun onLoad(context: PluginContext) = context.registerCatalog(this)
+            override suspend fun fetchFeed(url: String): OpdsFeed = fetchFeed(url, null)
+            override suspend fun fetchFeed(url: String, proxy: TorProxySettings?): OpdsFeed {
+                fetchLog.add(url to proxy)
+                return OpdsFeed(
+                    title = if (proxy != null) "Onion Feed" else "Clearnet Feed",
+                    url = url,
+                    entries = listOf(
+                        OpdsEntry(
+                            id = "$testPrefix:item",
+                            title = if (proxy != null) "Tor Entry" else "Clearnet Entry",
+                            authors = emptyList(),
+                            summary = null,
+                            navHref = null,
+                            acquisitionLinks = listOf(
+                                OpdsLink(
+                                    href = "$url/book.fb2",
+                                    rel = "http://opds-spec.org/acquisition",
+                                    type = "application/fb2+xml"
+                                )
+                            )
+                        )
+                    )
+                )
+            }
+            override suspend fun downloadBook(url: String): ByteArray = ByteArray(0)
+        }
+
+        val host = PluginHost().apply {
+            loadPlugin(Fb2Plugin())
+            loadPlugin(torAwarePlugin)
+        }
+        var currentSettings by mutableStateOf(
+            AppSettings(
+                library = LibrarySettings(
+                    scanDirectories = emptyList(),
+                    opdsCatalogs = listOf(
+                        OpdsCatalog(
+                            id = "cat_dual",
+                            name = "Dual Catalog",
+                            url = regularUrl,
+                            torUrl = onionUrl,
+                            useTor = false
+                        )
+                    ),
+                    torProxy = TorProxySettings(OpdsProxyType.SOCKS5, "127.0.0.1", 9050)
+                )
+            )
+        )
+        val stateStore = PluginStateStore()
+        val res = composeRule.activity
+        val torLabel = res.getString(R.string.opds_tor_badge)
+
+        composeRule.setContent {
+            OpdsScreen(
+                PluginScreenContext(
+                    host = host,
+                    plugin = torAwarePlugin,
+                    registry = PluginScreenRegistry(),
+                    settings = currentSettings,
+                    tokens = darkTokens,
+                    stateStore = stateStore,
+                    currentRoute = AppRoute.Plugin("opds"),
+                    onSettingsChange = { currentSettings = it },
+                    onNavigate = {},
+                    onBackToShelf = {},
+                    onOpenBook = {},
+                    onBookFileAdded = { _, _, _ -> },
+                    onBookFileRemoved = {}
+                )
+            )
+        }
+
+        // Initially clearnet URL is displayed; tap catalog's Tor badge (second "Tor" node — first is TopBar proxy button)
+        waitForText(regularUrl)
+        composeRule.onAllNodesWithText(torLabel)[0].performClick()
+        waitForText(res.getString(R.string.opds_tor_proxy_title))
+        composeRule.onNodeWithText("HTTP").performClick()
+        composeRule.onNodeWithText(res.getString(R.string.action_save)).performClick()
+        composeRule.waitUntil(3_000) {
+            currentSettings.library.torProxy == TorProxySettings(OpdsProxyType.HTTP, "127.0.0.1", 8118)
+        }
+
+        // Toggle Tor on the catalog card -> URL switches to onionUrl
+        composeRule.onAllNodesWithText(torLabel)[1].performClick()
+        waitForText(onionUrl)
+
+        // Open catalog -> fetches onionUrl with configured Orbot proxy!
+        composeRule.onNodeWithText("Dual Catalog").performClick()
+        waitForText("Tor Entry")
+        assertEquals(onionUrl, fetchLog.last().first)
+        assertEquals(TorProxySettings(OpdsProxyType.HTTP, "127.0.0.1", 8118), fetchLog.last().second)
     }
 }

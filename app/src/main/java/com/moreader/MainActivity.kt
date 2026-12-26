@@ -167,7 +167,7 @@ class MainActivity : ComponentActivity() {
         }
 
         val settingsStore = JsonSettingsStore(applicationContext)
-        val initialSettings = settingsStore.load()
+        val initialSettings = DevFixtures.seedSettingsIfNeeded(applicationContext, settingsStore)
         desiredWindowBrightness = if (initialSettings.appearance.brightnessSwipeEnabled) {
             initialSettings.appearance.customBrightness
         } else {
@@ -228,9 +228,17 @@ class MainActivity : ComponentActivity() {
             var isSyncing by remember { mutableStateOf(false) }
             var isOpeningBook by remember { mutableStateOf(false) }
             var shelfStatus by remember { mutableStateOf<String?>(null) }
+            var savedOpenedBookId by rememberSaveable { mutableStateOf<String?>(null) }
+            var savedOpenedBookUri by rememberSaveable { mutableStateOf<String?>(null) }
             var openedBook by remember { mutableStateOf<ShelfBook?>(null) }
             var readerOverlayVisible by remember { mutableStateOf(false) }
             val scope = rememberCoroutineScope()
+
+            fun setOpenedBook(book: ShelfBook?) {
+                openedBook = book
+                savedOpenedBookId = book?.bookId
+                savedOpenedBookUri = book?.fileUri
+            }
 
             val isReading = openedBook != null
             val reserveStatusBarSpace = !isReading || settings.appearance.showStatusBar
@@ -356,7 +364,7 @@ class MainActivity : ComponentActivity() {
 
             val navigateTo: (AppRoute) -> Unit = { route ->
                 readerOverlayVisible = false
-                openedBook = null
+                setOpenedBook(null)
                 currentRouteKey = route.toStorageKey()
             }
 
@@ -437,11 +445,13 @@ class MainActivity : ComponentActivity() {
                         progressByBookId = openResult.first
                         shelf = openResult.second
                         lastActiveBookId = bookId
-                        openedBook = ShelfBook(
-                            fileName = book.fileName,
-                            document = document,
-                            bookId = bookId,
-                            fileUri = book.fileUri
+                        setOpenedBook(
+                            ShelfBook(
+                                fileName = book.fileName,
+                                document = document,
+                                bookId = bookId,
+                                fileUri = book.fileUri
+                            )
                         )
                     } catch (e: CancellationException) {
                         throw e
@@ -513,7 +523,7 @@ class MainActivity : ComponentActivity() {
                 when {
                     openedBook != null -> {
                         readerOverlayVisible = false
-                        openedBook = null
+                        setOpenedBook(null)
                         currentRouteKey = AppRoute.Bookshelf.toStorageKey()
                         progressByBookId = progressStore.loadAll()
                         lastActiveBookId = progressStore.getLastActiveBookId()
@@ -597,6 +607,27 @@ class MainActivity : ComponentActivity() {
             LaunchedEffect(Unit) {
                 withContext(Dispatchers.IO) {
                     syncManager.ensureDefaultFoldersExist()
+                }
+                val seededShelf = DevFixtures.seedBooksIfNeeded(
+                    context = applicationContext,
+                    host = host,
+                    settings = settings,
+                    syncManager = syncManager
+                )
+                if (seededShelf != null) {
+                    shelf = seededShelf
+                }
+                if (openedBook == null && (savedOpenedBookId != null || savedOpenedBookUri != null)) {
+                    val toRestore = shelf.firstOrNull { b ->
+                        (savedOpenedBookId != null && b.id == savedOpenedBookId) ||
+                            (savedOpenedBookUri != null && b.fileUri == savedOpenedBookUri)
+                    }
+                    if (toRestore != null) {
+                        openLibraryBook(toRestore)
+                    } else {
+                        savedOpenedBookId = null
+                        savedOpenedBookUri = null
+                    }
                 }
                 if (settings.library.scanOnStartup) {
                     runSync(showSummary = false)
@@ -1085,7 +1116,7 @@ class MainActivity : ComponentActivity() {
                                         onDismiss = { readerOverlayVisible = false },
                                         onBackToShelf = {
                                             readerOverlayVisible = false
-                                            openedBook = null
+                                            setOpenedBook(null)
                                             currentRouteKey = AppRoute.Bookshelf.toStorageKey()
                                             progressByBookId = progressStore.loadAll()
                                             lastActiveBookId = progressStore.getLastActiveBookId()
@@ -1317,7 +1348,7 @@ class MainActivity : ComponentActivity() {
                                                         progressByBookId = openResult.first
                                                         shelf = openResult.second
                                                         lastActiveBookId = bookId
-                                                        openedBook = book.copy(fileUri = matchedUri)
+                                                        setOpenedBook(book.copy(fileUri = matchedUri))
                                                     } finally {
                                                         isOpeningBook = false
                                                     }

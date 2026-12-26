@@ -17,11 +17,29 @@ enum class LibraryViewMode { GRID, LIST }
 
 enum class LibrarySortBy { TITLE, DATE_ADDED, AUTHOR, GENRE, PUBLISHED_DATE, PERSONAL_RATING }
 
+enum class OpdsProxyType { SOCKS5, HTTP }
+
+data class TorProxySettings(
+    val type: OpdsProxyType = OpdsProxyType.SOCKS5,
+    val host: String = "127.0.0.1",
+    val port: Int = 9050
+) {
+    val isValid: Boolean get() = host.isNotBlank() && port in 1..65535
+    val displayAddress: String get() = "${host.trim()}:$port"
+}
+
 data class OpdsCatalog(
     val id: String,
     val name: String,
-    val url: String
-)
+    val url: String,
+    val torUrl: String = "",
+    val useTor: Boolean = false
+) {
+    val hasRegularUrl: Boolean get() = url.isNotBlank()
+    val hasTorUrl: Boolean get() = torUrl.isNotBlank()
+    val effectiveUseTor: Boolean get() = hasTorUrl && (useTor || !hasRegularUrl)
+    val activeUrl: String get() = if (effectiveUseTor) torUrl else url
+}
 
 data class LibrarySettings(
     val scanOnStartup: Boolean = true,
@@ -34,7 +52,8 @@ data class LibrarySettings(
     val viewMode: LibraryViewMode = LibraryViewMode.GRID,
     val gridColumns: Int = 3,
     val defaultSort: LibrarySortBy = LibrarySortBy.DATE_ADDED,
-    val opdsCatalogs: List<OpdsCatalog> = emptyList()
+    val opdsCatalogs: List<OpdsCatalog> = emptyList(),
+    val torProxy: TorProxySettings = TorProxySettings()
 ) {
     val canShowReaderProgress: Boolean get() = showProgress && showReaderProgress
 }

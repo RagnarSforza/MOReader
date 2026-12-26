@@ -41,6 +41,9 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -85,9 +88,12 @@ import com.moreader.core.OpdsCatalog
 import com.moreader.core.OpdsEntry
 import com.moreader.core.OpdsFeed
 import com.moreader.core.OpdsLink
+import com.moreader.core.OpdsProxyType
+import com.moreader.core.OpdsSearchLink
 import com.moreader.core.ReviewMatchQuery
 import com.moreader.core.ReviewRecord
 import com.moreader.core.ReviewTargetType
+import com.moreader.core.TorProxySettings
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -131,10 +137,13 @@ fun OpdsScreen(ctx: PluginScreenContext) {
     var showCatalogDialog by remember { mutableStateOf(false) }
     var editingCatalogId by remember { mutableStateOf<String?>(null) }
     var dialogUrl by remember { mutableStateOf(TextFieldValue("https://", TextRange("https://".length))) }
+    var dialogTorUrl by remember { mutableStateOf("") }
+    var dialogUseTor by remember { mutableStateOf(false) }
     var dialogName by remember { mutableStateOf("") }
     var dialogStatus by remember { mutableStateOf<String?>(null) }
     var dialogChecking by remember { mutableStateOf(false) }
     var dialogVerified by remember { mutableStateOf(false) }
+    var showTorProxyDialog by remember { mutableStateOf(false) }
     var catalogToDelete by remember { mutableStateOf<OpdsCatalog?>(null) }
     var downloadedActionTarget by remember { mutableStateOf<Pair<String, OpdsEntry>?>(null) }
     val reviewPlugin = remember(ctx.host) { ctx.host.getActiveReviewPlugin() }
@@ -222,8 +231,10 @@ fun OpdsScreen(ctx: PluginScreenContext) {
         targetUrl: String,
         newStack: List<OpdsCrumb>,
         catalogName: String = state.catalogName,
-        useCache: Boolean = false
+        useCache: Boolean = false,
+        useTor: Boolean = state.activeCatalogUseTor
     ) {
+        val activeProxy = if (useTor) ctx.settings.library.torProxy else null
         val cached = if (useCache) state.feedCache[targetUrl] else null
         if (cached != null) {
             activeFetchJob?.cancel()
@@ -231,6 +242,7 @@ fun OpdsScreen(ctx: PluginScreenContext) {
             activeRequestToken++
             state = state.copy(
                 catalogName = catalogName,
+                activeCatalogUseTor = useTor,
                 navStack = newStack,
                 currentFeed = cached,
                 openedBook = null,
@@ -248,6 +260,7 @@ fun OpdsScreen(ctx: PluginScreenContext) {
         if (plugin == null) {
             state = state.copy(
                 catalogName = catalogName,
+                activeCatalogUseTor = useTor,
                 navStack = newStack,
                 openedBook = null,
                 isLoading = false,
@@ -263,6 +276,7 @@ fun OpdsScreen(ctx: PluginScreenContext) {
         val token = ++activeRequestToken
         state = state.copy(
             catalogName = catalogName,
+            activeCatalogUseTor = useTor,
             navStack = newStack,
             openedBook = null,
             isLoading = true,
@@ -275,7 +289,7 @@ fun OpdsScreen(ctx: PluginScreenContext) {
 
         activeFetchJob = scope.launch {
             val result = try {
-                Result.success(withContext(Dispatchers.IO) { plugin.fetchFeed(targetUrl) })
+                Result.success(withContext(Dispatchers.IO) { plugin.fetchFeed(targetUrl, activeProxy) })
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
@@ -289,9 +303,15 @@ fun OpdsScreen(ctx: PluginScreenContext) {
                 } else {
                     newStack
                 }
+                val updatedCatalogSearchLinks = when {
+                    updatedStack.size == 1 -> feed.searchLinks
+                    state.catalogSearchLinks.isEmpty() && feed.searchLinks.isNotEmpty() -> feed.searchLinks
+                    else -> state.catalogSearchLinks
+                }
                 state = state.copy(
                     navStack = updatedStack,
                     currentFeed = feed,
+                    catalogSearchLinks = updatedCatalogSearchLinks,
                     feedCache = state.feedCache + (targetUrl to feed),
                     isLoading = false,
                     isLoadingMore = false,
@@ -316,12 +336,13 @@ fun OpdsScreen(ctx: PluginScreenContext) {
         val nextUrl = currentFeed.nextPageUrl ?: return
         if (state.isLoading || state.isLoadingMore) return
 
+        val activeProxy = if (state.activeCatalogUseTor) ctx.settings.library.torProxy else null
         val token = activeRequestToken
         state = state.copy(isLoadingMore = true, loadMoreError = null)
         activeLoadMoreJob?.cancel()
         activeLoadMoreJob = scope.launch {
             val result = try {
-                Result.success(withContext(Dispatchers.IO) { plugin.fetchFeed(nextUrl) })
+                Result.success(withContext(Dispatchers.IO) { plugin.fetchFeed(nextUrl, activeProxy) })
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
@@ -356,17 +377,34 @@ fun OpdsScreen(ctx: PluginScreenContext) {
     }
 
     fun openCatalog(catalog: OpdsCatalog) {
-        val rootCrumb = OpdsCrumb(url = catalog.url, title = catalog.name)
+        val useTor = catalog.effectiveUseTor
+        val targetUrl = catalog.activeUrl
+        val rootCrumb = OpdsCrumb(url = targetUrl, title = catalog.name)
         state = state.copy(
             catalogName = catalog.name,
+            activeCatalogUseTor = useTor,
             navStack = listOf(rootCrumb),
             currentFeed = null,
+            catalogSearchLinks = emptyList(),
+            resolvedSearchLinks = emptyList(),
+            resolvedSearchSourceKey = null,
+            isResolvingSearch = false,
+            searchResolveError = null,
+            isSearchOpen = false,
+            searchQuery = "",
+            selectedSearchIndex = 0,
             openedBook = null,
             isLoadingMore = false,
             loadMoreError = null,
             error = null
         )
-        fetchIntoStack(catalog.url, listOf(rootCrumb), catalogName = catalog.name, useCache = false)
+        fetchIntoStack(
+            targetUrl = targetUrl,
+            newStack = listOf(rootCrumb),
+            catalogName = catalog.name,
+            useCache = false,
+            useTor = useTor
+        )
     }
 
     fun openSubFeed(url: String, title: String) {
@@ -399,6 +437,7 @@ fun OpdsScreen(ctx: PluginScreenContext) {
         val catalogRootUrl = state.navStack.firstOrNull()?.url.orEmpty()
         val feedUrl = state.currentUrl.orEmpty()
 
+        val activeProxy = if (state.activeCatalogUseTor) ctx.settings.library.torProxy else null
         state = state.copy(downloadingEntryId = key, statusMessage = null)
         scope.launch {
             val res = BookDownloader.downloadAndSave(
@@ -407,7 +446,8 @@ fun OpdsScreen(ctx: PluginScreenContext) {
                 host = ctx.host,
                 entry = entry,
                 scanDirectories = ctx.settings.library.scanDirectories,
-                explicitLink = explicitLink
+                explicitLink = explicitLink,
+                proxy = activeProxy
             )
             res.fold(
                 onSuccess = { saved ->
@@ -474,6 +514,7 @@ fun OpdsScreen(ctx: PluginScreenContext) {
         val catalogRootUrl = state.navStack.firstOrNull()?.url.orEmpty()
         val feedUrl = state.currentUrl.orEmpty()
 
+        val activeProxy = if (state.activeCatalogUseTor) ctx.settings.library.torProxy else null
         state = state.copy(
             batchProgress = BatchDownloadProgress(completed = 0, total = targets.size),
             statusMessage = null
@@ -490,7 +531,8 @@ fun OpdsScreen(ctx: PluginScreenContext) {
                     catalogPlugin = plugin,
                     host = ctx.host,
                     entry = entry,
-                    scanDirectories = ctx.settings.library.scanDirectories
+                    scanDirectories = ctx.settings.library.scanDirectories,
+                    proxy = activeProxy
                 )
                 res.fold(
                     onSuccess = { saved ->
@@ -728,6 +770,130 @@ fun OpdsScreen(ctx: PluginScreenContext) {
         }
     }
 
+    val rawSearchLinks = state.effectiveRawSearchLinks
+    val activeProxy = if (state.activeCatalogUseTor) ctx.settings.library.torProxy else null
+    val searchSourceKey = remember(rawSearchLinks, activeProxy) {
+        val proxyKey = activeProxy?.let { "${it.type}:${it.displayAddress}" }.orEmpty()
+        proxyKey + "|" + rawSearchLinks.joinToString("|") { "${it.href}#${it.type}#${it.isOpenSearchDescription}" }
+    }
+    var searchResolveAttempt by remember { mutableIntStateOf(0) }
+    val keyboardController = LocalSoftwareKeyboardController.current
+
+    // Раскрываем OpenSearch XML и дедуплицируем поисковые ссылки при открытии панели поиска
+    LaunchedEffect(state.isSearchOpen, searchSourceKey, searchResolveAttempt, catalogPlugin) {
+        if (!state.isSearchOpen) return@LaunchedEffect
+        val plugin = catalogPlugin ?: return@LaunchedEffect
+        if (rawSearchLinks.isEmpty()) {
+            state = state.copy(
+                resolvedSearchLinks = emptyList(),
+                resolvedSearchSourceKey = searchSourceKey,
+                isResolvingSearch = false,
+                searchResolveError = null
+            )
+            return@LaunchedEffect
+        }
+        if (state.resolvedSearchSourceKey == searchSourceKey && state.searchResolveError == null) {
+            return@LaunchedEffect
+        }
+        val needsNetwork = rawSearchLinks.any { it.isOpenSearchDescription }
+        if (needsNetwork) {
+            state = state.copy(isResolvingSearch = true, searchResolveError = null)
+        }
+        val result = try {
+            Result.success(withContext(Dispatchers.IO) { plugin.resolveSearchLinks(rawSearchLinks, activeProxy) })
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            Log.e("OpdsScreen", "resolveSearchLinks failed", e)
+            Result.failure(e)
+        }
+        result.onSuccess { resolved ->
+            val clampedIndex = state.selectedSearchIndex.coerceIn(0, (resolved.size - 1).coerceAtLeast(0))
+            state = state.copy(
+                resolvedSearchLinks = resolved,
+                resolvedSearchSourceKey = searchSourceKey,
+                selectedSearchIndex = clampedIndex,
+                isResolvingSearch = false,
+                searchResolveError = null
+            )
+        }.onFailure { err ->
+            val directFallback = rawSearchLinks.filterNot { it.isOpenSearchDescription }
+            state = state.copy(
+                resolvedSearchLinks = directFallback,
+                resolvedSearchSourceKey = if (directFallback.isNotEmpty()) searchSourceKey else null,
+                isResolvingSearch = false,
+                searchResolveError = if (directFallback.isEmpty()) ErrorLocalizer.format(context, err) else null
+            )
+        }
+    }
+
+    val activeSearchLinks = remember(
+        state.resolvedSearchLinks,
+        state.resolvedSearchSourceKey,
+        searchSourceKey,
+        rawSearchLinks
+    ) {
+        if (state.resolvedSearchSourceKey == searchSourceKey && state.resolvedSearchLinks.isNotEmpty()) {
+            state.resolvedSearchLinks
+        } else {
+            rawSearchLinks.filterNot { it.isOpenSearchDescription }
+        }
+    }
+
+    fun submitSearch() {
+        val query = state.searchQuery.trim()
+        if (query.isEmpty()) return
+        val plugin = catalogPlugin ?: return
+        keyboardController?.hide()
+
+        val readyLinks = activeSearchLinks
+        if (readyLinks.isNotEmpty()) {
+            val chosen = readyLinks[state.selectedSearchIndex.coerceIn(0, readyLinks.lastIndex)]
+            val searchUrl = plugin.buildSearchUrl(chosen, query)
+            state = state.copy(isSearchOpen = false, searchResolveError = null)
+            openSubFeed(searchUrl, "🔍 $query")
+            return
+        }
+
+        if (rawSearchLinks.isEmpty() || state.isResolvingSearch) return
+        state = state.copy(isResolvingSearch = true, searchResolveError = null)
+        scope.launch {
+            val res = try {
+                Result.success(withContext(Dispatchers.IO) { plugin.resolveSearchLinks(rawSearchLinks, activeProxy) })
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                Log.e("OpdsScreen", "submitSearch resolve failed", e)
+                Result.failure(e)
+            }
+            res.onSuccess { resolved ->
+                if (resolved.isEmpty()) {
+                    state = state.copy(
+                        isResolvingSearch = false,
+                        searchResolveError = context.getString(R.string.err_not_opds_feed, "opensearch")
+                    )
+                    return@onSuccess
+                }
+                val idx = state.selectedSearchIndex.coerceIn(0, resolved.lastIndex)
+                val searchUrl = plugin.buildSearchUrl(resolved[idx], query)
+                state = state.copy(
+                    resolvedSearchLinks = resolved,
+                    resolvedSearchSourceKey = searchSourceKey,
+                    selectedSearchIndex = idx,
+                    isResolvingSearch = false,
+                    searchResolveError = null,
+                    isSearchOpen = false
+                )
+                openSubFeed(searchUrl, "🔍 $query")
+            }.onFailure { err ->
+                state = state.copy(
+                    isResolvingSearch = false,
+                    searchResolveError = ErrorLocalizer.format(context, err)
+                )
+            }
+        }
+    }
+
     val handleBack: () -> Unit = {
         when {
             state.openedBook != null -> {
@@ -735,6 +901,10 @@ fun OpdsScreen(ctx: PluginScreenContext) {
             }
             state.isSelectionMode -> {
                 state = state.copy(isSelectionMode = false, selectedEntryIds = emptySet())
+            }
+            state.isSearchOpen -> {
+                keyboardController?.hide()
+                state = state.copy(isSearchOpen = false)
             }
             state.canGoBack -> {
                 val previousStack = state.navStack.dropLast(1)
@@ -746,8 +916,17 @@ fun OpdsScreen(ctx: PluginScreenContext) {
                 activeRequestToken++
                 state = state.copy(
                     catalogName = "",
+                    activeCatalogUseTor = false,
                     navStack = emptyList(),
                     currentFeed = null,
+                    catalogSearchLinks = emptyList(),
+                    resolvedSearchLinks = emptyList(),
+                    resolvedSearchSourceKey = null,
+                    isResolvingSearch = false,
+                    searchResolveError = null,
+                    isSearchOpen = false,
+                    searchQuery = "",
+                    selectedSearchIndex = 0,
                     openedBook = null,
                     isLoading = false,
                     isLoadingMore = false,
@@ -793,6 +972,17 @@ fun OpdsScreen(ctx: PluginScreenContext) {
             actions = {
                 if (!state.isInCatalog) {
                     Text(
+                        text = stringResource(R.string.opds_tor_badge),
+                        color = accent,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .border(1.dp, accent.copy(alpha = 0.5f), RoundedCornerShape(6.dp))
+                            .clickable { showTorProxyDialog = true }
+                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                    Text(
                         text = stringResource(R.string.settings_add_plus),
                         color = accent,
                         fontSize = 15.sp,
@@ -801,6 +991,8 @@ fun OpdsScreen(ctx: PluginScreenContext) {
                             .clickable {
                                 editingCatalogId = null
                                 dialogUrl = TextFieldValue("https://", TextRange("https://".length))
+                                dialogTorUrl = ""
+                                dialogUseTor = false
                                 dialogName = ""
                                 dialogStatus = null
                                 dialogChecking = false
@@ -809,24 +1001,47 @@ fun OpdsScreen(ctx: PluginScreenContext) {
                             }
                             .padding(horizontal = 6.dp, vertical = 4.dp)
                     )
-                } else if (state.openedBook == null && hasDownloadableBooks && state.batchProgress == null) {
-                    Text(
-                        text = stringResource(
-                            if (state.isSelectionMode) R.string.action_cancel else R.string.opds_select_mode
-                        ),
-                        color = accent,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Medium,
-                        modifier = Modifier
-                            .clickable {
-                                state = if (state.isSelectionMode) {
-                                    state.copy(isSelectionMode = false, selectedEntryIds = emptySet())
-                                } else {
-                                    state.copy(isSelectionMode = true, selectedEntryIds = emptySet())
+                } else if (state.openedBook == null && state.batchProgress == null) {
+                    if (rawSearchLinks.isNotEmpty() && !state.isSelectionMode) {
+                        Text(
+                            text = stringResource(R.string.opds_search),
+                            color = if (state.isSearchOpen) bg else accent,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (state.isSearchOpen) accent else Color.Transparent)
+                                .clickable {
+                                    val nextOpen = !state.isSearchOpen
+                                    if (!nextOpen) keyboardController?.hide()
+                                    state = state.copy(isSearchOpen = nextOpen)
                                 }
-                            }
-                            .padding(horizontal = 6.dp, vertical = 4.dp)
-                    )
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                    if (hasDownloadableBooks) {
+                        Text(
+                            text = stringResource(
+                                if (state.isSelectionMode) R.string.action_cancel else R.string.opds_select_mode
+                            ),
+                            color = accent,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier
+                                .clickable {
+                                    state = if (state.isSelectionMode) {
+                                        state.copy(isSelectionMode = false, selectedEntryIds = emptySet())
+                                    } else {
+                                        state.copy(
+                                            isSelectionMode = true,
+                                            isSearchOpen = false,
+                                            selectedEntryIds = emptySet()
+                                        )
+                                    }
+                                }
+                                .padding(horizontal = 6.dp, vertical = 4.dp)
+                        )
+                    }
                 }
             }
         )
@@ -839,6 +1054,33 @@ fun OpdsScreen(ctx: PluginScreenContext) {
                 fgSecondary = fgSecondary,
                 accent = accent,
                 onCrumbClick = { idx -> jumpToCrumb(idx) }
+            )
+        }
+
+        if (state.isInCatalog && state.openedBook == null && state.isSearchOpen && rawSearchLinks.isNotEmpty()) {
+            OpdsSearchBar(
+                query = state.searchQuery,
+                searchLinks = activeSearchLinks,
+                selectedIndex = state.selectedSearchIndex,
+                isResolving = state.isResolvingSearch,
+                resolveError = state.searchResolveError,
+                bg = bg,
+                surface = surface,
+                fg = fg,
+                fgSecondary = fgSecondary,
+                accent = accent,
+                errorColor = errorColor,
+                onQueryChange = { state = state.copy(searchQuery = it) },
+                onSelectIndex = { state = state.copy(selectedSearchIndex = it) },
+                onSubmit = { submitSearch() },
+                onRetryResolve = {
+                    state = state.copy(resolvedSearchSourceKey = null, searchResolveError = null)
+                    searchResolveAttempt++
+                },
+                onClose = {
+                    keyboardController?.hide()
+                    state = state.copy(isSearchOpen = false)
+                }
             )
         }
 
@@ -906,13 +1148,25 @@ fun OpdsScreen(ctx: PluginScreenContext) {
         if (!state.isInCatalog) {
             OpdsCatalogList(
                 catalogs = ctx.settings.library.opdsCatalogs,
+                bg = bg,
                 fg = fg,
                 fgSecondary = fgSecondary,
                 accent = accent,
                 onOpen = { openCatalog(it) },
+                onToggleTor = { catalog ->
+                    if (!catalog.hasTorUrl || !catalog.hasRegularUrl) return@OpdsCatalogList
+                    val updated = ctx.settings.library.opdsCatalogs.map {
+                        if (it.id == catalog.id) it.copy(useTor = !it.useTor) else it
+                    }
+                    ctx.onSettingsChange(
+                        ctx.settings.copy(library = ctx.settings.library.copy(opdsCatalogs = updated))
+                    )
+                },
                 onEdit = { catalog ->
                     editingCatalogId = catalog.id
                     dialogUrl = TextFieldValue(catalog.url, TextRange(catalog.url.length))
+                    dialogTorUrl = catalog.torUrl
+                    dialogUseTor = catalog.effectiveUseTor
                     dialogName = catalog.name
                     dialogStatus = null
                     dialogChecking = false
@@ -932,6 +1186,8 @@ fun OpdsScreen(ctx: PluginScreenContext) {
                 entry = bookEntry,
                 state = state,
                 ctx = ctx,
+                catalogPlugin = catalogPlugin,
+                activeProxy = activeProxy,
                 matchedReviews = bookMatched,
                 canReview = reviewPlugin != null,
                 bg = bg,
@@ -1172,13 +1428,21 @@ fun OpdsScreen(ctx: PluginScreenContext) {
         val hasUrlHost = rawUrl.isNotBlank() &&
             !rawUrl.equals("https://", ignoreCase = true) &&
             !rawUrl.equals("http://", ignoreCase = true)
+        val rawTorUrl = dialogTorUrl.trim()
+        val hasTorHost = rawTorUrl.isNotBlank() &&
+            !rawTorUrl.equals("https://", ignoreCase = true) &&
+            !rawTorUrl.equals("http://", ignoreCase = true)
+        val effectiveDialogUseTor = hasTorHost && (dialogUseTor || !hasUrlHost)
+        val hasAnyHost = hasUrlHost || hasTorHost
 
         fun triggerVerify() {
-            if (dialogChecking || !hasUrlHost) return
+            if (dialogChecking || !hasAnyHost) return
+            val targetRaw = if (effectiveDialogUseTor) rawTorUrl else rawUrl
+            val verifyProxy = if (effectiveDialogUseTor) ctx.settings.library.torProxy else null
             dialogChecking = true
             dialogStatus = context.getString(R.string.opds_checking)
             scope.launch {
-                val res = probeOpdsCatalog(dialogUrl.text)
+                val res = probeOpdsCatalog(targetRaw, proxy = verifyProxy)
                 dialogChecking = false
                 res.onSuccess { title ->
                     dialogVerified = true
@@ -1205,7 +1469,7 @@ fun OpdsScreen(ctx: PluginScreenContext) {
                 )
             },
             text = {
-                val keyboardController = LocalSoftwareKeyboardController.current
+                val dialogKeyboardController = LocalSoftwareKeyboardController.current
                 val windowInfo = LocalWindowInfo.current
                 val dialogView = LocalView.current
                 LaunchedEffect(editingCatalogId) {
@@ -1218,14 +1482,17 @@ fun OpdsScreen(ctx: PluginScreenContext) {
                         snapshotFlow { windowInfo.isWindowFocused }.first { it }
                         withFrameNanos {}
                         urlFocusRequester.requestFocus()
-                        keyboardController?.show()
+                        dialogKeyboardController?.show()
                         if (dialogWindow != null) {
                             WindowCompat.getInsetsController(dialogWindow, dialogView)
                                 .show(WindowInsetsCompat.Type.ime())
                         }
                     }
                 }
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.verticalScroll(rememberScrollState())
+                ) {
                     OutlinedTextField(
                         value = dialogUrl,
                         onValueChange = { incoming ->
@@ -1237,12 +1504,11 @@ fun OpdsScreen(ctx: PluginScreenContext) {
                             } else {
                                 incoming
                             }
-                            dialogVerified = false
+                            if (editingCatalogId == null) dialogVerified = false
                             dialogStatus = null
                         },
                         label = { Text(stringResource(R.string.opds_url_label)) },
                         singleLine = true,
-                        enabled = editingCatalogId == null,
                         keyboardOptions = KeyboardOptions(
                             keyboardType = KeyboardType.Uri,
                             autoCorrectEnabled = false,
@@ -1253,26 +1519,67 @@ fun OpdsScreen(ctx: PluginScreenContext) {
                         ),
                         modifier = Modifier.focusRequester(urlFocusRequester)
                     )
-                    if (editingCatalogId == null) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    OutlinedTextField(
+                        value = dialogTorUrl,
+                        onValueChange = { incoming ->
+                            dialogTorUrl = incoming.trim()
+                            if (editingCatalogId == null) dialogVerified = false
+                            dialogStatus = null
+                        },
+                        label = { Text(stringResource(R.string.opds_tor_url_label)) },
+                        placeholder = { Text("http://…onion/opds") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Uri,
+                            autoCorrectEnabled = false,
+                            imeAction = ImeAction.Go
+                        ),
+                        keyboardActions = KeyboardActions(
+                            onGo = { triggerVerify() }
+                        )
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = stringResource(R.string.opds_use_tor),
+                            color = if (hasTorHost) fg else fgSecondary,
+                            fontSize = 14.sp
+                        )
+                        Switch(
+                            checked = effectiveDialogUseTor,
+                            enabled = hasTorHost && hasUrlHost,
+                            onCheckedChange = { checked ->
+                                dialogUseTor = checked
+                                if (editingCatalogId == null) dialogVerified = false
+                                dialogStatus = null
+                            },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = bg,
+                                checkedTrackColor = accent
+                            )
+                        )
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        TextButton(
+                            enabled = !dialogChecking && hasAnyHost,
+                            onClick = { triggerVerify() }
                         ) {
-                            TextButton(
-                                enabled = !dialogChecking && hasUrlHost,
-                                onClick = { triggerVerify() }
-                            ) {
-                                Text(if (dialogChecking) "…" else stringResource(R.string.opds_check))
-                            }
+                            Text(if (dialogChecking) "…" else stringResource(R.string.opds_check))
+                        }
 
-                            dialogStatus?.let {
-                                Text(
-                                    text = it,
-                                    fontSize = 12.sp,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
+                        dialogStatus?.let {
+                            Text(
+                                text = it,
+                                fontSize = 12.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     }
                     OutlinedTextField(
@@ -1284,22 +1591,34 @@ fun OpdsScreen(ctx: PluginScreenContext) {
                 }
             },
             confirmButton = {
+                val canSave = dialogName.isNotBlank() && hasAnyHost &&
+                    (editingCatalogId != null || dialogVerified)
                 TextButton(
-                    enabled = dialogVerified && dialogName.isNotBlank() && hasUrlHost,
+                    enabled = canSave,
                     onClick = {
-                        val normalizedUrl = dialogUrl.text.trim().let {
-                            if (it.startsWith("http://") || it.startsWith("https://")) it else "https://$it"
-                        }
+                        val normalizedUrl = if (hasUrlHost) normalizeOpdsUrl(rawUrl, isTorUrl = false) else ""
+                        val normalizedTorUrl = if (hasTorHost) normalizeOpdsUrl(rawTorUrl, isTorUrl = true) else ""
                         val list = ctx.settings.library.opdsCatalogs
                         val updated = if (editingCatalogId == null) {
                             list + OpdsCatalog(
                                 id = UUID.randomUUID().toString(),
                                 name = dialogName.trim(),
-                                url = normalizedUrl
+                                url = normalizedUrl,
+                                torUrl = normalizedTorUrl,
+                                useTor = effectiveDialogUseTor
                             )
                         } else {
                             list.map {
-                                if (it.id == editingCatalogId) it.copy(name = dialogName.trim()) else it
+                                if (it.id == editingCatalogId) {
+                                    it.copy(
+                                        name = dialogName.trim(),
+                                        url = normalizedUrl,
+                                        torUrl = normalizedTorUrl,
+                                        useTor = effectiveDialogUseTor
+                                    )
+                                } else {
+                                    it
+                                }
                             }
                         }
                         ctx.onSettingsChange(
@@ -1313,6 +1632,112 @@ fun OpdsScreen(ctx: PluginScreenContext) {
             },
             dismissButton = {
                 TextButton(onClick = { showCatalogDialog = false }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
+            }
+        )
+    }
+
+    if (showTorProxyDialog) {
+        val currentProxy = ctx.settings.library.torProxy
+        var proxyType by remember(showTorProxyDialog) { mutableStateOf(currentProxy.type) }
+        var proxyHost by remember(showTorProxyDialog) { mutableStateOf(currentProxy.host) }
+        var proxyPortText by remember(showTorProxyDialog) { mutableStateOf(currentProxy.port.toString()) }
+        val parsedPort = proxyPortText.trim().toIntOrNull()
+        val isPortValid = parsedPort != null && parsedPort in 1..65535
+
+        AlertDialog(
+            onDismissRequest = { showTorProxyDialog = false },
+            title = { Text(stringResource(R.string.opds_tor_proxy_title)) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = stringResource(R.string.opds_tor_proxy_type),
+                        color = fgSecondary,
+                        fontSize = 12.sp
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OpdsProxyType.entries.forEach { option ->
+                            val selected = proxyType == option
+                            Text(
+                                text = option.name,
+                                color = if (selected) bg else fg,
+                                fontSize = 13.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(if (selected) accent else fg.copy(alpha = 0.08f))
+                                    .border(
+                                        width = 1.dp,
+                                        color = if (selected) accent else fg.copy(alpha = 0.2f),
+                                        shape = RoundedCornerShape(16.dp)
+                                    )
+                                    .clickable {
+                                        val prev = proxyType
+                                        proxyType = option
+                                        if (prev == OpdsProxyType.SOCKS5 && option == OpdsProxyType.HTTP && proxyPortText.trim() == "9050") {
+                                            proxyPortText = "8118"
+                                        } else if (prev == OpdsProxyType.HTTP && option == OpdsProxyType.SOCKS5 && proxyPortText.trim() == "8118") {
+                                            proxyPortText = "9050"
+                                        }
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+                    OutlinedTextField(
+                        value = proxyHost,
+                        onValueChange = { proxyHost = it },
+                        label = { Text(stringResource(R.string.opds_tor_proxy_host)) },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Uri,
+                            autoCorrectEnabled = false
+                        )
+                    )
+                    OutlinedTextField(
+                        value = proxyPortText,
+                        onValueChange = { proxyPortText = it.filter { ch -> ch.isDigit() } },
+                        label = { Text(stringResource(R.string.opds_tor_proxy_port)) },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
+                    )
+                    Text(
+                        text = stringResource(R.string.opds_tor_proxy_hint),
+                        color = fgSecondary,
+                        fontSize = 12.sp
+                    )
+                    TextButton(
+                        onClick = {
+                            proxyType = OpdsProxyType.SOCKS5
+                            proxyHost = "127.0.0.1"
+                            proxyPortText = "9050"
+                        }
+                    ) {
+                        Text(stringResource(R.string.opds_tor_proxy_reset), color = accent)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = proxyHost.isNotBlank() && isPortValid,
+                    onClick = {
+                        val updatedProxy = TorProxySettings(
+                            type = proxyType,
+                            host = proxyHost.trim(),
+                            port = parsedPort!!
+                        )
+                        ctx.onSettingsChange(
+                            ctx.settings.copy(
+                                library = ctx.settings.library.copy(torProxy = updatedProxy)
+                            )
+                        )
+                        showTorProxyDialog = false
+                    }
+                ) { Text(stringResource(R.string.action_save)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showTorProxyDialog = false }) {
                     Text(stringResource(R.string.action_cancel))
                 }
             }
@@ -1620,8 +2045,43 @@ private fun OpdsFeedList(
             val preferredLink = remember(entry) { BookDownloader.pickBestLink(entry, ctx.host) }
             val displayTitle = entry.title.ifBlank { untitledLabel }
             val shape = RoundedCornerShape(8.dp)
+            val prevGroupTitle = feed.entries.getOrNull(index - 1)?.groupTitle
+            val currentGroupTitle = entry.groupTitle
+            val currentGroupHref = entry.groupHref
 
-            Row(
+            Column(modifier = Modifier.fillMaxWidth()) {
+                if (!currentGroupTitle.isNullOrBlank() && currentGroupTitle != prevGroupTitle) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = if (index == 0) 0.dp else 8.dp, bottom = 6.dp)
+                    ) {
+                        Text(
+                            text = currentGroupTitle,
+                            color = fgSecondary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (!currentGroupHref.isNullOrBlank()) {
+                            Text(
+                                text = "${stringResource(R.string.opds_group_see_all)} →",
+                                color = accent,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier
+                                    .clickable { onNavigateFolder(currentGroupHref, currentGroupTitle) }
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                }
+
+                Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1820,6 +2280,7 @@ private fun OpdsFeedList(
                     }
                 }
             }
+            }
         }
 
         if (state.isLoadingMore) {
@@ -1875,6 +2336,8 @@ private fun OpdsBookDetailView(
     entry: OpdsEntry,
     state: OpdsUiState,
     ctx: PluginScreenContext,
+    catalogPlugin: CatalogPlugin?,
+    activeProxy: TorProxySettings?,
     matchedReviews: MatchedReviews,
     canReview: Boolean,
     bg: Color,
@@ -1897,10 +2360,10 @@ private fun OpdsBookDetailView(
     val isDownloaded = entryKey in state.downloadedEntryKeys
     val failure = state.failedDownloads.firstOrNull { it.entryKey == entryKey }
 
-    var coverBitmap by remember(entry.coverUrl) { mutableStateOf<ImageBitmap?>(null) }
-    LaunchedEffect(entry.coverUrl) {
+    var coverBitmap by remember(entry.coverUrl, activeProxy) { mutableStateOf<ImageBitmap?>(null) }
+    LaunchedEffect(entry.coverUrl, activeProxy, catalogPlugin) {
         val url = entry.coverUrl ?: return@LaunchedEffect
-        coverBitmap = loadCoverBitmap(url)
+        coverBitmap = loadCoverBitmap(url, catalogPlugin, activeProxy)
     }
 
     Column(
@@ -2191,21 +2654,29 @@ private fun DetailMetaRow(
     }
 }
 
-private suspend fun loadCoverBitmap(url: String): ImageBitmap? = withContext(Dispatchers.IO) {
+private suspend fun loadCoverBitmap(
+    url: String,
+    catalogPlugin: CatalogPlugin?,
+    proxy: TorProxySettings?
+): ImageBitmap? = withContext(Dispatchers.IO) {
     runCatching {
-        val conn = (URI.create(url).toURL().openConnection() as HttpURLConnection).apply {
-            connectTimeout = 15_000
-            readTimeout = 30_000
-            instanceFollowRedirects = true
-            setRequestProperty("User-Agent", "MoReader/1.0")
+        val bytes = if (catalogPlugin != null) {
+            catalogPlugin.fetchResource(url, proxy)
+        } else {
+            val conn = (URI.create(url).toURL().openConnection() as HttpURLConnection).apply {
+                connectTimeout = 15_000
+                readTimeout = 30_000
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", "MoReader/1.0")
+            }
+            try {
+                if (conn.responseCode !in 200..299) return@runCatching null
+                conn.inputStream?.use { it.readBytes() } ?: return@runCatching null
+            } finally {
+                conn.disconnect()
+            }
         }
-        try {
-            if (conn.responseCode !in 200..299) return@runCatching null
-            val bytes = conn.inputStream?.use { it.readBytes() } ?: return@runCatching null
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
-        } finally {
-            conn.disconnect()
-        }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
     }.getOrNull()
 }
 
@@ -2233,6 +2704,9 @@ private fun cleanHtmlSummary(raw: String?, singleLine: Boolean): String? {
 }
 
 private fun extractSeriesHint(entry: OpdsEntry): Pair<String?, String?> {
+    if (!entry.seriesName.isNullOrBlank()) {
+        return entry.seriesName to entry.seriesIndex
+    }
     val summary = cleanHtmlSummary(entry.summary, singleLine = false)
     if (summary != null) {
         val match = Regex("(?im)^\\s*(?:Серия|Серія|Series)\\s*:\\s*(.+?)(?:\\s*#\\s*(\\d+(?:[.,]\\d+)?))?\\s*$")
@@ -2402,10 +2876,12 @@ private fun FailedDownloadsBanner(
 @Composable
 private fun OpdsCatalogList(
     catalogs: List<OpdsCatalog>,
+    bg: Color,
     fg: Color,
     fgSecondary: Color,
     accent: Color,
     onOpen: (OpdsCatalog) -> Unit,
+    onToggleTor: (OpdsCatalog) -> Unit,
     onEdit: (OpdsCatalog) -> Unit,
     onDelete: (OpdsCatalog) -> Unit
 ) {
@@ -2457,7 +2933,7 @@ private fun OpdsCatalogList(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = catalog.url,
+                        text = catalog.activeUrl,
                         color = fgSecondary,
                         fontSize = 12.sp,
                         maxLines = 1,
@@ -2467,8 +2943,28 @@ private fun OpdsCatalogList(
 
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
+                    if (catalog.hasTorUrl) {
+                        val isTorOn = catalog.effectiveUseTor
+                        val canToggle = catalog.hasRegularUrl
+                        Text(
+                            text = stringResource(R.string.opds_tor_badge),
+                            color = if (isTorOn) bg else fgSecondary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (isTorOn) accent else fg.copy(alpha = 0.08f))
+                                .border(
+                                    width = 1.dp,
+                                    color = if (isTorOn) accent else fg.copy(alpha = 0.2f),
+                                    shape = RoundedCornerShape(12.dp)
+                                )
+                                .clickable(enabled = canToggle) { onToggleTor(catalog) }
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
                     Text(
                         text = "✎",
                         color = accent,
@@ -2486,6 +2982,201 @@ private fun OpdsCatalogList(
                             .padding(4.dp)
                     )
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OpdsSearchBar(
+    query: String,
+    searchLinks: List<OpdsSearchLink>,
+    selectedIndex: Int,
+    isResolving: Boolean,
+    resolveError: String?,
+    bg: Color,
+    surface: Color,
+    fg: Color,
+    fgSecondary: Color,
+    accent: Color,
+    errorColor: Color,
+    onQueryChange: (String) -> Unit,
+    onSelectIndex: (Int) -> Unit,
+    onSubmit: () -> Unit,
+    onRetryResolve: () -> Unit,
+    onClose: () -> Unit
+) {
+    val focusRequester = remember { FocusRequester() }
+    val keyboardController = LocalSoftwareKeyboardController.current
+
+    LaunchedEffect(Unit) {
+        withFrameNanos {}
+        runCatching { focusRequester.requestFocus() }
+        keyboardController?.show()
+    }
+
+    Column(
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 8.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(surface)
+            .border(1.dp, fg.copy(alpha = 0.14f), RoundedCornerShape(10.dp))
+            .padding(10.dp)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            OutlinedTextField(
+                value = query,
+                onValueChange = onQueryChange,
+                placeholder = {
+                    Text(
+                        text = stringResource(R.string.opds_search_placeholder),
+                        color = fgSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(
+                    imeAction = ImeAction.Search
+                ),
+                keyboardActions = KeyboardActions(
+                    onSearch = { onSubmit() }
+                ),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedTextColor = fg,
+                    unfocusedTextColor = fg,
+                    cursorColor = accent,
+                    focusedBorderColor = accent,
+                    unfocusedBorderColor = fg.copy(alpha = 0.25f)
+                ),
+                trailingIcon = if (query.isNotEmpty()) {
+                    {
+                        Text(
+                            text = "✕",
+                            color = fgSecondary,
+                            fontSize = 14.sp,
+                            modifier = Modifier
+                                .clickable { onQueryChange("") }
+                                .padding(6.dp)
+                        )
+                    }
+                } else {
+                    null
+                },
+                modifier = Modifier
+                    .weight(1f)
+                    .focusRequester(focusRequester)
+            )
+
+            val canSubmit = query.isNotBlank() && !isResolving
+            Text(
+                text = stringResource(R.string.opds_search_action),
+                color = if (canSubmit) bg else fgSecondary,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(if (canSubmit) accent else fg.copy(alpha = 0.12f))
+                    .clickable(enabled = canSubmit) { onSubmit() }
+                    .padding(horizontal = 12.dp, vertical = 12.dp)
+            )
+
+            Text(
+                text = "✕",
+                color = fgSecondary,
+                fontSize = 16.sp,
+                modifier = Modifier
+                    .clickable { onClose() }
+                    .padding(4.dp)
+            )
+        }
+
+        if (searchLinks.size > 1) {
+            val titleCounts = remember(searchLinks) {
+                searchLinks.groupingBy { it.title?.trim().orEmpty() }.eachCount()
+            }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+            ) {
+                searchLinks.forEachIndexed { idx, link ->
+                    val rawTitle = link.title?.trim().orEmpty()
+                    val label = when {
+                        rawTitle.isNotEmpty() && (titleCounts[rawTitle] ?: 0) == 1 -> rawTitle
+                        rawTitle.isNotEmpty() -> "$rawTitle (${idx + 1})"
+                        else -> stringResource(R.string.opds_search_option_numbered, idx + 1)
+                    }
+                    val isSelected = idx == selectedIndex.coerceIn(0, searchLinks.lastIndex)
+                    Text(
+                        text = label,
+                        color = if (isSelected) bg else fg,
+                        fontSize = 12.sp,
+                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(if (isSelected) accent else fg.copy(alpha = 0.08f))
+                            .border(
+                                width = 1.dp,
+                                color = if (isSelected) accent else fg.copy(alpha = 0.18f),
+                                shape = RoundedCornerShape(16.dp)
+                            )
+                            .clickable { onSelectIndex(idx) }
+                            .padding(horizontal = 10.dp, vertical = 5.dp)
+                    )
+                }
+            }
+        }
+
+        if (isResolving) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                CircularProgressIndicator(
+                    color = accent,
+                    strokeWidth = 2.dp,
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = stringResource(R.string.opds_search_resolving),
+                    color = fgSecondary,
+                    fontSize = 12.sp
+                )
+            }
+        } else if (resolveError != null) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = resolveError,
+                    color = errorColor,
+                    fontSize = 12.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f).padding(end = 8.dp)
+                )
+                Text(
+                    text = stringResource(R.string.action_retry),
+                    color = accent,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .clickable { onRetryResolve() }
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                )
             }
         }
     }

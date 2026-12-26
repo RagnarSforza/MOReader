@@ -18,6 +18,10 @@ object ErrorLocalizer {
             return formatCode(context, cause.code, cause.args)
         }
 
+        if (isCleartextBlocked(error)) {
+            return context.getString(R.string.err_insecure_http)
+        }
+
         return when (error) {
             is SocketTimeoutException -> context.getString(R.string.err_timeout)
             is UnknownHostException, is ConnectException -> context.getString(R.string.err_no_connection)
@@ -27,6 +31,18 @@ object ErrorLocalizer {
             is SAXException -> context.getString(R.string.err_invalid_xml)
             else -> error.message?.ifBlank { null } ?: context.getString(R.string.err_unknown)
         }
+    }
+
+    private fun isCleartextBlocked(error: Throwable): Boolean {
+        var current: Throwable? = error
+        repeat(5) {
+            val msg = current?.message
+            if (msg != null && msg.contains("cleartext", ignoreCase = true)) {
+                return true
+            }
+            current = current?.cause ?: return false
+        }
+        return false
     }
 
     private fun formatCode(context: Context, code: ReaderErrorCode, args: List<String>): String =
@@ -51,5 +67,6 @@ object ErrorLocalizer {
             ReaderErrorCode.FB2_EMPTY_ARCHIVE -> context.getString(R.string.err_fb2_empty_archive)
             ReaderErrorCode.TRANSLATOR_UNAVAILABLE -> context.getString(R.string.err_translator_unavailable)
             ReaderErrorCode.TRANSLATION_FAILED -> context.getString(R.string.err_translation_failed)
+            ReaderErrorCode.TOR_PROXY_UNAVAILABLE -> context.getString(R.string.err_tor_proxy_unavailable, args.firstOrNull().orEmpty())
         }
 }

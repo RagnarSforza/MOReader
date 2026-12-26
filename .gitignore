@@ -18,3 +18,9 @@ keystore.properties
 app/src/main/assets/*.epub
 app/src/main/assets/*.fb2
 app/src/main/assets/*.fb2.zip
+
+# Local dev-only fixtures (do not commit personal URLs or copyrighted books)
+app/src/debug/assets/dev_fixtures.local.json
+app/src/debug/assets/books/*
+!app/src/debug/assets/books/.gitkeep
+

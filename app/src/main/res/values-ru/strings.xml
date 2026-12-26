@@ -256,4 +256,21 @@
     <string name="settings_translate_target_lang">Переводить на язык</string>
     <string name="settings_lang_auto">Авто</string>
     <string name="settings_search_language">Поиск языка…</string>
+    <string name="opds_search">Поиск</string>
+    <string name="opds_search_placeholder">Поиск по каталогу…</string>
+    <string name="opds_search_action">Найти</string>
+    <string name="opds_search_option_numbered">Поиск %1$d</string>
+    <string name="opds_search_resolving">Загрузка параметров поиска…</string>
+    <string name="opds_group_see_all">Все</string>
+    <string name="err_insecure_http">Незащищённое HTTP-соединение заблокировано из-за риска перехвата данных. Каталог должен использовать HTTPS.</string>
+    <string name="err_tor_proxy_unavailable">Не удалось подключиться к прокси Tor/Orbot (%1$s). Убедитесь, что Orbot запущен.</string>
+    <string name="opds_tor_url_label">Tor URL (.onion, необязательно)</string>
+    <string name="opds_use_tor">Использовать Tor (Orbot)</string>
+    <string name="opds_tor_badge">Tor</string>
+    <string name="opds_tor_proxy_title">Прокси Tor (Orbot)</string>
+    <string name="opds_tor_proxy_type">Тип прокси</string>
+    <string name="opds_tor_proxy_host">Хост прокси</string>
+    <string name="opds_tor_proxy_port">Порт прокси</string>
+    <string name="opds_tor_proxy_reset">По умолчанию Orbot</string>
+    <string name="opds_tor_proxy_hint">Порты Orbot по умолчанию: SOCKS5 — 9050, HTTP — 8118</string>
 </resources>

@@ -255,4 +255,21 @@
     <string name="settings_translate_target_lang">Translate to</string>
     <string name="settings_lang_auto">Auto</string>
     <string name="settings_search_language">Search language…</string>
+    <string name="opds_search">Search</string>
+    <string name="opds_search_placeholder">Search catalog…</string>
+    <string name="opds_search_action">Find</string>
+    <string name="opds_search_option_numbered">Search %1$d</string>
+    <string name="opds_search_resolving">Loading search options…</string>
+    <string name="opds_group_see_all">See all</string>
+    <string name="err_insecure_http">Unencrypted HTTP connection blocked due to security risk. The catalog must use HTTPS.</string>
+    <string name="err_tor_proxy_unavailable">Could not connect to Tor/Orbot proxy (%1$s). Make sure Orbot is running.</string>
+    <string name="opds_tor_url_label">Tor URL (.onion, optional)</string>
+    <string name="opds_use_tor">Use Tor (Orbot)</string>
+    <string name="opds_tor_badge">Tor</string>
+    <string name="opds_tor_proxy_title">Tor proxy (Orbot)</string>
+    <string name="opds_tor_proxy_type">Proxy type</string>
+    <string name="opds_tor_proxy_host">Proxy host</string>
+    <string name="opds_tor_proxy_port">Proxy port</string>
+    <string name="opds_tor_proxy_reset">Orbot defaults</string>
+    <string name="opds_tor_proxy_hint">Default Orbot ports: SOCKS5 — 9050, HTTP — 8118</string>
 </resources>

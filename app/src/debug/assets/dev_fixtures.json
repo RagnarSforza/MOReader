@@ -1,0 +1,14 @@
+{
+  "opdsCatalogs": [
+    {
+      "id": "dev-gutenberg",
+      "name": "Project Gutenberg (OPDS 2.0)",
+      "url": "https://www.gutenberg.org/opds/"
+    },
+    {
+      "id": "dev-anarchist",
+      "name": "The Anarchist Library",
+      "url": "https://theanarchistlibrary.org/opds"
+    }
+  ]
+}

@@ -256,4 +256,21 @@
     <string name="settings_translate_target_lang">Перекладати на мову</string>
     <string name="settings_lang_auto">Авто</string>
     <string name="settings_search_language">Пошук мови…</string>
+    <string name="opds_search">Пошук</string>
+    <string name="opds_search_placeholder">Пошук по каталогу…</string>
+    <string name="opds_search_action">Знайти</string>
+    <string name="opds_search_option_numbered">Пошук %1$d</string>
+    <string name="opds_search_resolving">Завантаження параметрів пошуку…</string>
+    <string name="opds_group_see_all">Усі</string>
+    <string name="err_insecure_http">Незахищене HTTP-з\'єднання заблоковано через ризик перехоплення даних. Каталог має використовувати HTTPS.</string>
+    <string name="err_tor_proxy_unavailable">Не вдалося підключитися до проксі Tor/Orbot (%1$s). Переконайтеся, що Orbot запущено.</string>
+    <string name="opds_tor_url_label">Tor URL (.onion, необов\'язково)</string>
+    <string name="opds_use_tor">Використовувати Tor (Orbot)</string>
+    <string name="opds_tor_badge">Tor</string>
+    <string name="opds_tor_proxy_title">Проксі Tor (Orbot)</string>
+    <string name="opds_tor_proxy_type">Тип проксі</string>
+    <string name="opds_tor_proxy_host">Хост проксі</string>
+    <string name="opds_tor_proxy_port">Порт проксі</string>
+    <string name="opds_tor_proxy_reset">Типові для Orbot</string>
+    <string name="opds_tor_proxy_hint">Типові порти Orbot: SOCKS5 — 9050, HTTP — 8118</string>
 </resources>
