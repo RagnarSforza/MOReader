@@ -36,9 +36,11 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -59,9 +61,13 @@ import com.moreader.core.PluginHost
 import com.moreader.core.ThemeProvider
 import com.moreader.core.ThemeTokens
 import com.moreader.core.TranslatorLanguage
+import com.moreader.plugin.tutorial.DefaultTutorialPlugin
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
 
-private enum class SettingsSection {
+enum class SettingsSection {
     APPEARANCE,
     THEME_EDITOR,
     LIBRARY,
@@ -85,7 +91,10 @@ fun SettingsScreen(
     onThemeReset: (String) -> Unit,
     onLanguageChange: (String) -> Unit,
     onNavigate: (AppRoute) -> Unit,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    requestedSection: Pair<Int, SettingsSection?>? = null,
+    settingsStore: JsonSettingsStore? = null,
+    onStartTutorial: (() -> Unit)? = null
 ) {
     val bg = Color(tokens.background)
     val surface = Color(tokens.surface)
@@ -99,6 +108,12 @@ fun SettingsScreen(
     var editorReturnSectionName by rememberSaveable { mutableStateOf(SettingsSection.PLUGINS.name) }
     val activeSection = activeSectionName?.let { runCatching { SettingsSection.valueOf(it) }.getOrNull() }
     val editedTheme = availableThemes.firstOrNull { it.id == editingThemeId } ?: tokens
+
+    LaunchedEffect(requestedSection) {
+        if (requestedSection != null) {
+            activeSectionName = requestedSection.second?.name
+        }
+    }
 
     fun openThemeEditor(themeId: String, returnTo: SettingsSection) {
         editingThemeId = themeId
@@ -182,10 +197,13 @@ fun SettingsScreen(
                         settings = settings,
                         activeThemeName = tokens.name,
                         host = host,
+                        settingsStore = settingsStore,
                         surface = surface,
                         fg = fg,
                         fgSecondary = fgSecondary,
                         accent = accent,
+                        errorColor = Color(tokens.error),
+                        onSettingsChange = onSettingsChange,
                         onOpenSection = { activeSectionName = it.name }
                     )
                 }
@@ -265,7 +283,8 @@ fun SettingsScreen(
                         onThemeImported = { imported ->
                             onThemeImported(imported)
                             openThemeEditor(imported.id, returnTo = SettingsSection.PLUGINS)
-                        }
+                        },
+                        onStartTutorial = onStartTutorial
                     )
                 }
             }
@@ -278,10 +297,13 @@ private fun SettingsRootMenu(
     settings: AppSettings,
     activeThemeName: String,
     host: PluginHost,
+    settingsStore: JsonSettingsStore?,
     surface: Color,
     fg: Color,
     fgSecondary: Color,
     accent: Color,
+    errorColor: Color,
+    onSettingsChange: (AppSettings) -> Unit,
     onOpenSection: (SettingsSection) -> Unit
 ) {
     val langLabel = when (settings.appearance.languageTag) {
@@ -356,6 +378,220 @@ private fun SettingsRootMenu(
         accent = accent,
         onClick = { onOpenSection(SettingsSection.PLUGINS) }
     )
+
+    SettingsBackupCard(
+        settingsStore = settingsStore,
+        host = host,
+        notifications = settings.notifications,
+        surface = surface,
+        fg = fg,
+        fgSecondary = fgSecondary,
+        accent = accent,
+        errorColor = errorColor,
+        onSettingsImported = onSettingsChange
+    )
+}
+
+@Composable
+private fun SettingsBackupCard(
+    settingsStore: JsonSettingsStore?,
+    host: PluginHost,
+    notifications: com.moreader.core.NotificationSettings,
+    surface: Color,
+    fg: Color,
+    fgSecondary: Color,
+    accent: Color,
+    errorColor: Color,
+    onSettingsImported: (AppSettings) -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val effectiveStore = remember(settingsStore, context) {
+        settingsStore ?: JsonSettingsStore(context.applicationContext)
+    }
+    val activeStorage = remember(host) { host.getActiveStorage() }
+    var statusText by remember { mutableStateOf<String?>(null) }
+    var statusIsError by remember { mutableStateOf(false) }
+
+    val exportSettingsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val ok = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val json = effectiveStore.exportJson()
+                        context.contentResolver.openOutputStream(uri)?.use { out ->
+                            out.write(json.toByteArray(Charsets.UTF_8))
+                            out.flush()
+                        } ?: error("Cannot open output stream")
+                    }.isSuccess
+                }
+                statusIsError = !ok
+                statusText = context.getString(
+                    if (ok) R.string.settings_backup_exported else R.string.settings_backup_error
+                )
+            }
+        }
+    }
+
+    val importSettingsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val imported = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val raw = context.contentResolver.openInputStream(uri)?.use {
+                            it.readBytes().decodeToString()
+                        } ?: error("Empty stream")
+                        effectiveStore.importJson(raw)
+                    }.getOrNull()
+                }
+                if (imported != null) {
+                    onSettingsImported(imported)
+                    statusIsError = false
+                    statusText = context.getString(R.string.settings_backup_imported)
+                } else if (notifications.canShowErrors) {
+                    statusIsError = true
+                    statusText = context.getString(R.string.settings_backup_error)
+                }
+            }
+        }
+    }
+
+    val exportStorageLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        val storage = activeStorage ?: return@rememberLauncherForActivityResult
+        if (uri != null) {
+            scope.launch {
+                val ok = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val json = StorageBackupCodec.exportJson(storage)
+                        context.contentResolver.openOutputStream(uri)?.use { out ->
+                            out.write(json.toByteArray(Charsets.UTF_8))
+                            out.flush()
+                        } ?: error("Cannot open output stream")
+                    }.isSuccess
+                }
+                statusIsError = !ok
+                statusText = context.getString(
+                    if (ok) R.string.settings_backup_exported else R.string.settings_backup_error
+                )
+            }
+        }
+    }
+
+    val importStorageLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        val storage = activeStorage ?: return@rememberLauncherForActivityResult
+        if (uri != null) {
+            scope.launch {
+                val count = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val raw = context.contentResolver.openInputStream(uri)?.use {
+                            it.readBytes().decodeToString()
+                        } ?: error("Empty stream")
+                        StorageBackupCodec.importJson(storage, raw)
+                    }.getOrNull()
+                }
+                if (count != null) {
+                    statusIsError = false
+                    statusText = context.getString(R.string.settings_storage_imported, count)
+                } else if (notifications.canShowErrors) {
+                    statusIsError = true
+                    statusText = context.getString(R.string.settings_backup_error)
+                }
+            }
+        }
+    }
+
+    SettingsGroupCard(
+        surface = surface,
+        fg = fg,
+        modifier = Modifier.tutorialTarget(DefaultTutorialPlugin.TARGET_SETTINGS_BACKUP)
+    ) {
+        Text(
+            text = stringResource(R.string.settings_backup_title),
+            color = accent,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(bottom = 6.dp)
+        )
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text(
+                text = stringResource(R.string.settings_import_settings),
+                color = accent,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(accent.copy(alpha = 0.14f))
+                    .clickable { importSettingsLauncher.launch(arrayOf("application/json", "text/*")) }
+                    .padding(horizontal = 10.dp, vertical = 9.dp)
+            )
+            Text(
+                text = stringResource(R.string.settings_export_settings),
+                color = fg,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(fg.copy(alpha = 0.08f))
+                    .clickable { exportSettingsLauncher.launch("moreader-settings.json") }
+                    .padding(horizontal = 10.dp, vertical = 9.dp)
+            )
+        }
+        if (activeStorage != null) {
+            Spacer(Modifier.height(8.dp))
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = stringResource(R.string.settings_import_storage),
+                    color = accent,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(accent.copy(alpha = 0.14f))
+                        .clickable { importStorageLauncher.launch(arrayOf("application/json", "text/*")) }
+                        .padding(horizontal = 10.dp, vertical = 9.dp)
+                )
+                Text(
+                    text = stringResource(R.string.settings_export_storage),
+                    color = fg,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(fg.copy(alpha = 0.08f))
+                        .clickable { exportStorageLauncher.launch("moreader-storage.json") }
+                        .padding(horizontal = 10.dp, vertical = 9.dp)
+                )
+            }
+        }
+        statusText?.let { msg ->
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = msg,
+                color = if (statusIsError) errorColor else fgSecondary,
+                fontSize = 12.sp
+            )
+        }
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -491,7 +727,11 @@ private fun AppearanceSectionContent(
         }
     }
 
-    SettingsGroupCard(surface = surface, fg = fg) {
+    SettingsGroupCard(
+        surface = surface,
+        fg = fg,
+        modifier = Modifier.tutorialTarget(DefaultTutorialPlugin.TARGET_APPEARANCE_TOGGLES)
+    ) {
 
         ToggleRow(
             title = stringResource(R.string.settings_show_status_bar),
@@ -584,7 +824,12 @@ private fun LibrarySectionContent(
     onSettingsChange: (AppSettings) -> Unit,
     onPickDirectory: () -> Unit
 ) {
-    SettingsGroupCard(surface = surface, fg = fg) {
+    val tutorialTargets = LocalTutorialTargets.current
+    SettingsGroupCard(
+        surface = surface,
+        fg = fg,
+        modifier = Modifier.tutorialTarget(DefaultTutorialPlugin.TARGET_SCAN_DIRS)
+    ) {
         ToggleRow(
             title = stringResource(R.string.settings_scan_on_startup),
             checked = settings.library.scanOnStartup,
@@ -608,7 +853,10 @@ private fun LibrarySectionContent(
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Medium,
                 modifier = Modifier
-                    .clickable(onClick = onPickDirectory)
+                    .clickable {
+                        tutorialTargets?.notifyInteraction(DefaultTutorialPlugin.TARGET_SCAN_DIRS)
+                        onPickDirectory()
+                    }
                     .padding(4.dp)
             )
         }
@@ -646,7 +894,11 @@ private fun LibrarySectionContent(
         }
     }
 
-    SettingsGroupCard(surface = surface, fg = fg) {
+    SettingsGroupCard(
+        surface = surface,
+        fg = fg,
+        modifier = Modifier.tutorialTarget(DefaultTutorialPlugin.TARGET_LIBRARY_TOGGLES)
+    ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -848,7 +1100,8 @@ private fun PluginsSectionContent(
     errorColor: Color,
     onSettingsChange: (AppSettings) -> Unit,
     onOpenThemePlugin: (String) -> Unit,
-    onThemeImported: (ThemeTokens) -> Unit
+    onThemeImported: (ThemeTokens) -> Unit,
+    onStartTutorial: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val plugins = remember(host) { host.getAllPlugins() }
@@ -893,7 +1146,11 @@ private fun PluginsSectionContent(
     }
 
     // Плагины тем (включая импортированные темы) — открываются на редактирование
-    SettingsGroupCard(surface = surface, fg = fg) {
+    SettingsGroupCard(
+        surface = surface,
+        fg = fg,
+        modifier = Modifier.tutorialTarget(DefaultTutorialPlugin.TARGET_PLUGINS_THEMES)
+    ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -949,6 +1206,46 @@ private fun PluginsSectionContent(
                     color = accent,
                     fontSize = 22.sp,
                     fontWeight = FontWeight.SemiBold
+                )
+            }
+        }
+    }
+
+    val tutorialPlugin = remember(host) { host.getActiveTutorialPlugin() }
+    if (tutorialPlugin != null && onStartTutorial != null) {
+        SettingsGroupCard(
+            surface = surface,
+            fg = fg,
+            modifier = Modifier.tutorialTarget(DefaultTutorialPlugin.TARGET_TUTORIAL_RESTART)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                    Text(
+                        text = stringResource(R.string.settings_tutorial_plugin),
+                        color = accent,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "${tutorialPlugin.name} · v${tutorialPlugin.version}",
+                        color = fgSecondary,
+                        fontSize = 12.sp
+                    )
+                }
+                Text(
+                    text = stringResource(R.string.settings_tutorial_start),
+                    color = accent,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(accent.copy(alpha = 0.14f))
+                        .clickable(onClick = onStartTutorial)
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
                 )
             }
         }
@@ -1231,11 +1528,12 @@ private fun SettingsCategoryCard(
 private fun SettingsGroupCard(
     surface: Color,
     fg: Color,
+    modifier: Modifier = Modifier,
     content: @Composable ColumnScope.() -> Unit
 ) {
     val shape = RoundedCornerShape(10.dp)
     Column(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .clip(shape)
             .background(surface)

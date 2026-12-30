@@ -31,6 +31,7 @@ import com.moreader.core.AppSettings
 import com.moreader.core.NavigablePlugin
 import com.moreader.core.PluginHost
 import com.moreader.core.ReaderPlugin
+import com.moreader.plugin.tutorial.DefaultTutorialPlugin
 import com.moreader.core.ThemeTokens
 
 sealed interface AppRoute {
@@ -134,14 +135,18 @@ fun AppNavigationMenuButton(
     var menuExpanded by remember { mutableStateOf(false) }
     val navigablePlugins = remember(host) { host.getNavigablePlugins() }
 
-    Box(modifier = modifier) {
+    val tutorialTargets = LocalTutorialTargets.current
+    Box(modifier = modifier.tutorialTarget(DefaultTutorialPlugin.TARGET_TOPBAR_MENU)) {
         Text(
             text = "⋮",
             color = accent,
             fontSize = 24.sp,
             fontWeight = FontWeight.Bold,
             modifier = Modifier
-                .clickable { menuExpanded = true }
+                .clickable {
+                    tutorialTargets?.notifyInteraction(DefaultTutorialPlugin.TARGET_TOPBAR_MENU)
+                    menuExpanded = true
+                }
                 .padding(horizontal = 8.dp, vertical = 4.dp)
         )
 

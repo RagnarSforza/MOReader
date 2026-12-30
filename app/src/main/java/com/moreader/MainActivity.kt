@@ -76,6 +76,7 @@ import com.moreader.core.ReaderCssCodec
 import com.moreader.core.TextActionOutcome
 import com.moreader.core.TextActionPlugin
 import com.moreader.core.TextSelectionContext
+import com.moreader.core.TutorialDestination
 import com.moreader.epub.readium.ReadiumEpubPlugin
 import com.moreader.plugin.bookmarks.DefaultBookmarksPlugin
 import com.moreader.plugin.catalog.opds.DefaultOpdsPlugin
@@ -90,6 +91,7 @@ import com.moreader.plugin.textaction.translate.TranslateTextActionPlugin
 import com.moreader.plugin.theme.defaultdark.DefaultDarkThemePlugin
 import com.moreader.plugin.theme.defaultlight.DefaultLightThemePlugin
 import com.moreader.plugin.translator.google.GoogleTranslatorPlugin
+import com.moreader.plugin.tutorial.DefaultTutorialPlugin
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -216,6 +218,7 @@ class MainActivity : ComponentActivity() {
         host.loadPlugin(GoogleTranslatorPlugin())
         host.loadPlugin(CopyTextActionPlugin())
         host.loadPlugin(TranslateTextActionPlugin())
+        host.loadPlugin(DefaultTutorialPlugin())
 
         val syncManager = LibrarySyncManager(applicationContext, host, libraryStore)
         val screenRegistry = createPluginScreenRegistry()
@@ -258,6 +261,13 @@ class MainActivity : ComponentActivity() {
             var savedOpenedBookUri by rememberSaveable { mutableStateOf<String?>(null) }
             var openedBook by remember { mutableStateOf<ShelfBook?>(null) }
             var readerOverlayVisible by remember { mutableStateOf(false) }
+            val tutorialPlugin = remember(host) { host.getActiveTutorialPlugin() }
+            val tutorialTargets = remember { TutorialTargetRegistry() }
+            var showTutorialWelcome by rememberSaveable { mutableStateOf(false) }
+            var activeTutorialStepIndex by rememberSaveable { mutableStateOf<Int?>(null) }
+            var tutorialSampleBookUri by rememberSaveable { mutableStateOf<String?>(null) }
+            var settingsSectionRequest by remember { mutableStateOf<Pair<Int, SettingsSection?>?>(null) }
+            var settingsSectionRequestSeq by remember { mutableIntStateOf(0) }
             val scope = rememberCoroutineScope()
 
             fun setOpenedBook(book: ShelfBook?) {
@@ -398,6 +408,88 @@ class MainActivity : ComponentActivity() {
                 readerOverlayVisible = false
                 setOpenedBook(null)
                 currentRouteKey = route.toStorageKey()
+            }
+
+            fun openSettingsSection(section: SettingsSection?) {
+                settingsSectionRequestSeq++
+                settingsSectionRequest = settingsSectionRequestSeq to section
+                navigateTo(AppRoute.Settings)
+            }
+
+            fun cleanupTutorialSampleBook() {
+                val uri = tutorialSampleBookUri ?: return
+                tutorialSampleBookUri = null
+                scope.launch {
+                    val removedId = shelf.firstOrNull { it.fileUri == uri }?.id
+                    withContext(Dispatchers.IO) {
+                        runCatching { File(uri).delete() }
+                    }
+                    shelf = syncManager.removeBookByUri(uri)
+                    if (removedId != null) {
+                        progressByBookId = withContext(Dispatchers.IO) {
+                            progressStore.removeBook(removedId)
+                        }
+                        lastActiveBookId = progressStore.getLastActiveBookId()
+                    }
+                }
+            }
+
+            fun dismissTutorialForever() {
+                showTutorialWelcome = false
+                activeTutorialStepIndex = null
+                cleanupTutorialSampleBook()
+                val plugin = tutorialPlugin ?: return
+                val currentPluginMap = settings.pluginValues[plugin.id].orEmpty()
+                if (plugin.shouldShowOnStartup(currentPluginMap)) {
+                    val updatedPluginValues = settings.pluginValues + (plugin.id to plugin.markDismissed(currentPluginMap))
+                    val updated = settings.copy(pluginValues = updatedPluginValues)
+                    settings = updated
+                    settingsStore.save(updated)
+                }
+            }
+
+            fun startGuidedTutorial() {
+                val plugin = tutorialPlugin ?: return
+                if (plugin.steps.isEmpty()) return
+                tutorialTargets.clearInteractions()
+                showTutorialWelcome = false
+                activeTutorialStepIndex = 0
+            }
+
+            suspend fun ensureTutorialSampleBook() {
+                val plugin = tutorialPlugin ?: return
+                val existingUri = tutorialSampleBookUri
+                if (existingUri != null && shelf.any { it.fileUri == existingUri }) return
+                val langTag = settings.appearance.languageTag.ifBlank { Locale.getDefault().language }
+                val samplePair = plugin.buildSampleBookFb2(langTag)
+                val fileName = samplePair.first
+                val bytes = samplePair.second
+                val targetFile = withContext(Dispatchers.IO) {
+                    val dir = File(applicationContext.filesDir, "tutorial").apply {
+                        if (!exists()) mkdirs()
+                    }
+                    File(dir, fileName).apply { writeBytes(bytes) }
+                }
+                val filePath = targetFile.absolutePath
+                tutorialSampleBookUri = filePath
+                shelf = syncManager.importBook(filePath, fileName)
+            }
+
+            LaunchedEffect(activeTutorialStepIndex) {
+                val idx = activeTutorialStepIndex ?: return@LaunchedEffect
+                val plugin = tutorialPlugin ?: return@LaunchedEffect
+                val step = plugin.steps.getOrNull(idx) ?: return@LaunchedEffect
+                if (step.requiresSampleBook) {
+                    ensureTutorialSampleBook()
+                }
+                when (step.destination) {
+                    TutorialDestination.BOOKSHELF -> navigateTo(AppRoute.Bookshelf)
+                    TutorialDestination.SETTINGS_ROOT -> openSettingsSection(null)
+                    TutorialDestination.SETTINGS_LIBRARY -> openSettingsSection(SettingsSection.LIBRARY)
+                    TutorialDestination.SETTINGS_APPEARANCE -> openSettingsSection(SettingsSection.APPEARANCE)
+                    TutorialDestination.SETTINGS_PLUGINS -> openSettingsSection(SettingsSection.PLUGINS)
+                    TutorialDestination.OPDS_CATALOGS -> navigateTo(AppRoute.Plugin("opds"))
+                }
             }
 
             fun runSync(showSummary: Boolean) {
@@ -664,6 +756,18 @@ class MainActivity : ComponentActivity() {
                 if (settings.library.scanOnStartup) {
                     runSync(showSummary = false)
                 }
+                val isTestRun = runCatching {
+                    Class.forName("androidx.test.platform.app.InstrumentationRegistry")
+                    true
+                }.getOrDefault(false)
+                if (!isTestRun &&
+                    tutorialPlugin != null &&
+                    activeTutorialStepIndex == null &&
+                    openedBook == null &&
+                    tutorialPlugin.shouldShowOnStartup(settings.pluginValues[tutorialPlugin.id].orEmpty())
+                ) {
+                    showTutorialWelcome = true
+                }
             }
 
             val baseDensity = LocalDensity.current
@@ -730,8 +834,10 @@ class MainActivity : ComponentActivity() {
             CompositionLocalProvider(
                 LocalDensity provides scaledDensity,
                 LocalTextStyle provides baseTextStyle.copy(fontFamily = uiFontFamily),
-                LocalActiveBookAction provides openActiveBookAction
+                LocalActiveBookAction provides openActiveBookAction,
+                LocalTutorialTargets provides tutorialTargets
             ) {
+                Box(modifier = Modifier.fillMaxSize()) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -1417,7 +1523,14 @@ class MainActivity : ComponentActivity() {
                                     recreate()
                                 },
                                 onNavigate = navigateTo,
-                                onBack = { navigateTo(AppRoute.Bookshelf) }
+                                onBack = { navigateTo(AppRoute.Bookshelf) },
+                                requestedSection = settingsSectionRequest,
+                                settingsStore = settingsStore,
+                                onStartTutorial = if (tutorialPlugin != null) {
+                                    { startGuidedTutorial() }
+                                } else {
+                                    null
+                                }
                             )
                         }
                         currentRoute is AppRoute.Plugin -> {
@@ -1511,6 +1624,70 @@ class MainActivity : ComponentActivity() {
                             )
                         }
                     }
+                }
+
+                if (showTutorialWelcome && tutorialPlugin != null) {
+                    TutorialWelcomeDialog(
+                        tokens = tokens,
+                        onStartTutorial = { startGuidedTutorial() },
+                        onAddFolders = {
+                            dismissTutorialForever()
+                            openSettingsSection(SettingsSection.LIBRARY)
+                        },
+                        onImportBackup = {
+                            dismissTutorialForever()
+                            openSettingsSection(null)
+                        },
+                        onDismissForever = { dismissTutorialForever() }
+                    )
+                }
+
+                val currentStepIdx = activeTutorialStepIndex
+                if (currentStepIdx != null && tutorialPlugin != null && openedBook == null) {
+                    val step = tutorialPlugin.steps.getOrNull(currentStepIdx)
+                    if (step != null) {
+                        val sampleBook = tutorialSampleBookUri?.let { uri ->
+                            shelf.firstOrNull { it.fileUri == uri }
+                        }
+                        val isStepCompleted = !step.requiresAction ||
+                            tutorialTargets.interactionCount(step.targetId) > 0
+                        TutorialSpotlightOverlay(
+                            step = step,
+                            stepIndex = currentStepIdx,
+                            totalSteps = tutorialPlugin.steps.size,
+                            targetRect = tutorialTargets.get(step.targetId),
+                            isStepCompleted = isStepCompleted,
+                            tokens = tokens,
+                            canOpenSampleBook = sampleBook != null,
+                            onTrySampleBook = {
+                                if (sampleBook != null) {
+                                    tutorialTargets.notifyInteraction(DefaultTutorialPlugin.TARGET_FIRST_BOOK)
+                                    openLibraryBook(sampleBook)
+                                }
+                            },
+                            onPrev = {
+                                activeTutorialStepIndex = (currentStepIdx - 1).coerceAtLeast(0)
+                            },
+                            onNext = {
+                                if (currentStepIdx >= tutorialPlugin.steps.lastIndex) {
+                                    dismissTutorialForever()
+                                    navigateTo(AppRoute.Bookshelf)
+                                } else {
+                                    activeTutorialStepIndex = currentStepIdx + 1
+                                }
+                            },
+                            onSkip = {
+                                if (currentStepIdx >= tutorialPlugin.steps.lastIndex) {
+                                    dismissTutorialForever()
+                                    navigateTo(AppRoute.Bookshelf)
+                                } else {
+                                    activeTutorialStepIndex = currentStepIdx + 1
+                                }
+                            },
+                            onExit = { dismissTutorialForever() }
+                        )
+                    }
+                }
                 }
             }
             }

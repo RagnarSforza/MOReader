@@ -17,8 +17,8 @@ android {
         applicationId = "com.moreader"
         minSdk = 28
         targetSdk = 37
-        versionCode = 10
-        versionName = "0.4.2-alpha"
+        versionCode = 11
+        versionName = "0.5.0-alpha"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -86,6 +86,7 @@ dependencies {
     implementation(project(":plugin:translator:google"))
     implementation(project(":plugin:textaction:copy"))
     implementation(project(":plugin:textaction:translate"))
+    implementation(project(":plugin:tutorial:default"))
     testImplementation(libs.junit)
     androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)

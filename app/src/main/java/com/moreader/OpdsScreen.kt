@@ -94,6 +94,7 @@ import com.moreader.core.ReviewMatchQuery
 import com.moreader.core.ReviewRecord
 import com.moreader.core.ReviewTargetType
 import com.moreader.core.TorProxySettings
+import com.moreader.plugin.tutorial.DefaultTutorialPlugin
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -971,36 +972,47 @@ fun OpdsScreen(ctx: PluginScreenContext) {
             onBack = handleBack,
             actions = {
                 if (!state.isInCatalog) {
-                    Text(
-                        text = stringResource(R.string.opds_tor_badge),
-                        color = accent,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Medium,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .border(1.dp, accent.copy(alpha = 0.5f), RoundedCornerShape(6.dp))
-                            .clickable { showTorProxyDialog = true }
-                            .padding(horizontal = 8.dp, vertical = 3.dp)
-                    )
-                    Text(
-                        text = stringResource(R.string.settings_add_plus),
-                        color = accent,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Medium,
-                        modifier = Modifier
-                            .clickable {
-                                editingCatalogId = null
-                                dialogUrl = TextFieldValue("https://", TextRange("https://".length))
-                                dialogTorUrl = ""
-                                dialogUseTor = false
-                                dialogName = ""
-                                dialogStatus = null
-                                dialogChecking = false
-                                dialogVerified = false
-                                showCatalogDialog = true
-                            }
-                            .padding(horizontal = 6.dp, vertical = 4.dp)
-                    )
+                    val tutorialTargets = LocalTutorialTargets.current
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.tutorialTarget(DefaultTutorialPlugin.TARGET_OPDS_ACTIONS)
+                    ) {
+                        Text(
+                            text = stringResource(R.string.opds_tor_badge),
+                            color = accent,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .border(1.dp, accent.copy(alpha = 0.5f), RoundedCornerShape(6.dp))
+                                .clickable {
+                                    tutorialTargets?.notifyInteraction(DefaultTutorialPlugin.TARGET_OPDS_ACTIONS)
+                                    showTorProxyDialog = true
+                                }
+                                .padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                        Text(
+                            text = stringResource(R.string.settings_add_plus),
+                            color = accent,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier
+                                .clickable {
+                                    tutorialTargets?.notifyInteraction(DefaultTutorialPlugin.TARGET_OPDS_ACTIONS)
+                                    editingCatalogId = null
+                                    dialogUrl = TextFieldValue("https://", TextRange("https://".length))
+                                    dialogTorUrl = ""
+                                    dialogUseTor = false
+                                    dialogName = ""
+                                    dialogStatus = null
+                                    dialogChecking = false
+                                    dialogVerified = false
+                                    showCatalogDialog = true
+                                }
+                                .padding(horizontal = 6.dp, vertical = 4.dp)
+                        )
+                    }
                 } else if (state.openedBook == null && state.batchProgress == null) {
                     if (rawSearchLinks.isNotEmpty() && !state.isSelectionMode) {
                         Text(

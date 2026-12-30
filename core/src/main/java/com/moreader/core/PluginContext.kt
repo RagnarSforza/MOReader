@@ -10,6 +10,7 @@ interface PluginContext {
     fun registerTextAction(action: TextActionPlugin)
     fun registerBookmarkPlugin(plugin: BookmarkPlugin)
     fun registerTranslator(translator: TranslatorPlugin)
+    fun registerTutorialPlugin(plugin: TutorialPlugin)
 
     fun getActiveStorage(driverId: String? = null): StoragePlugin?
     fun getActiveTranslator(engineId: String? = null): TranslatorPlugin?

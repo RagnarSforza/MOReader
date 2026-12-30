@@ -11,6 +11,7 @@ class PluginHost : PluginContext {
     private val textActions = mutableListOf<TextActionPlugin>()
     private val bookmarkPlugins = mutableListOf<BookmarkPlugin>()
     private val translators = mutableMapOf<String, TranslatorPlugin>()
+    private val tutorialPlugins = mutableListOf<TutorialPlugin>()
     private val listeners = mutableListOf<(CoreEvent) -> Unit>()
 
     @Volatile
@@ -36,6 +37,7 @@ class PluginHost : PluginContext {
         if (removed is TextActionPlugin) textActions.remove(removed)
         if (removed is BookmarkPlugin) bookmarkPlugins.remove(removed)
         if (removed is TranslatorPlugin) translators.remove(removed.engineId)
+        if (removed is TutorialPlugin) tutorialPlugins.remove(removed)
         removed.onUnload()
     }
 
@@ -77,6 +79,10 @@ class PluginHost : PluginContext {
         translators[translator.engineId] = translator
     }
 
+    override fun registerTutorialPlugin(plugin: TutorialPlugin) {
+        if (plugin !in tutorialPlugins) tutorialPlugins.add(plugin)
+    }
+
     override fun getActiveStorage(driverId: String?): StoragePlugin? {
         val requested = driverId?.takeIf { it.isNotBlank() } ?: preferredStorageDriver?.takeIf { it.isNotBlank() }
         if (requested != null) {
@@ -113,6 +119,8 @@ class PluginHost : PluginContext {
     fun getTextActionPlugins(): List<TextActionPlugin> = textActions.sortedBy { it.order }
     fun getActiveBookmarkPlugin(): BookmarkPlugin? = bookmarkPlugins.firstOrNull()
     fun getTranslatorPlugins(): List<TranslatorPlugin> = translators.values.toList()
+    fun getActiveTutorialPlugin(): TutorialPlugin? = tutorialPlugins.firstOrNull()
+    fun getTutorialPlugins(): List<TutorialPlugin> = tutorialPlugins.toList()
 
     fun getTheme(id: String): ThemeProvider? = themes[id]
     fun getAllThemes(): List<ThemeProvider> = themes.values.toList()

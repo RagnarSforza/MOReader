@@ -25,9 +25,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -69,6 +69,7 @@ import com.moreader.core.PluginHost
 import com.moreader.core.ReviewMatchQuery
 import com.moreader.core.ReviewRecord
 import com.moreader.core.ThemeTokens
+import com.moreader.plugin.tutorial.DefaultTutorialPlugin
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -109,6 +110,7 @@ fun BookshelfScreen(
     val surface = Color(tokens.surface)
     val accent = Color(tokens.accent)
     val errorColor = Color(tokens.error)
+    val tutorialTargets = LocalTutorialTargets.current
 
     var selectedSort by remember(defaultSort) { mutableStateOf(defaultSort) }
     var filterAuthor by remember { mutableStateOf<String?>(null) }
@@ -396,34 +398,49 @@ fun BookshelfScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.fillMaxSize()
                 ) {
-                    items(filteredAndSorted, key = { it.fileUri }) { item ->
+                    itemsIndexed(filteredAndSorted, key = { _, item -> item.fileUri }) { index, item ->
                         val progress = if (showProgress) readingProgress[item.id] else null
                         val matched = matchedReviewsByBookId[item.id] ?: MatchedReviews()
-                        BookListRow(
-                            item = item,
-                            progressPercent = progress?.progressPercent,
-                            matchedReviews = matched,
-                            tokens = tokens,
-                            canReview = reviewPlugin != null,
-                            textPrimary = textPrimary,
-                            textSecondary = textSecondary,
-                            surface = surface,
-                            accent = accent,
-                            errorColor = errorColor,
-                            onClick = { onBookClick(item) },
-                            onShowDetails = { detailsBook = item },
-                            onLeaveReview = {
-                                reviewEditorTarget = ReviewEditorTarget(
-                                    bookId = item.id,
-                                    bookTitle = item.title.ifBlank { item.fileName },
-                                    authors = item.authors,
-                                    seriesName = item.series
-                                )
-                            },
-                            onViewReviews = { viewingMatchedBook = item },
-                            onShare = { onBookShare(item) },
-                            onRequestDelete = { deleteCandidate = item }
-                        )
+                        Box(
+                            modifier = if (index == 0) {
+                                Modifier.tutorialTarget(DefaultTutorialPlugin.TARGET_FIRST_BOOK)
+                            } else {
+                                Modifier
+                            }
+                        ) {
+                            BookListRow(
+                                item = item,
+                                progressPercent = progress?.progressPercent,
+                                matchedReviews = matched,
+                                tokens = tokens,
+                                canReview = reviewPlugin != null,
+                                textPrimary = textPrimary,
+                                textSecondary = textSecondary,
+                                surface = surface,
+                                accent = accent,
+                                errorColor = errorColor,
+                                onClick = {
+                                    tutorialTargets?.notifyInteraction(DefaultTutorialPlugin.TARGET_FIRST_BOOK)
+                                    onBookClick(item)
+                                },
+                                onShowDetails = {
+                                    tutorialTargets?.notifyInteraction(DefaultTutorialPlugin.TARGET_FIRST_BOOK)
+                                    detailsBook = item
+                                },
+                                onLeaveReview = {
+                                    tutorialTargets?.notifyInteraction(DefaultTutorialPlugin.TARGET_FIRST_BOOK)
+                                    reviewEditorTarget = ReviewEditorTarget(
+                                        bookId = item.id,
+                                        bookTitle = item.title.ifBlank { item.fileName },
+                                        authors = item.authors,
+                                        seriesName = item.series
+                                    )
+                                },
+                                onViewReviews = { viewingMatchedBook = item },
+                                onShare = { onBookShare(item) },
+                                onRequestDelete = { deleteCandidate = item }
+                            )
+                        }
                     }
                 }
             }
@@ -443,35 +460,50 @@ fun BookshelfScreen(
                     verticalArrangement = Arrangement.spacedBy(vGap),
                     modifier = Modifier.fillMaxSize()
                 ) {
-                    items(filteredAndSorted, key = { it.fileUri }) { item ->
+                    itemsIndexed(filteredAndSorted, key = { _, item -> item.fileUri }) { index, item ->
                         val progress = if (showProgress) readingProgress[item.id] else null
                         val matched = matchedReviewsByBookId[item.id] ?: MatchedReviews()
-                        BookCard(
-                            item = item,
-                            compact = cols >= 4,
-                            progressPercent = progress?.progressPercent,
-                            matchedReviews = matched,
-                            tokens = tokens,
-                            canReview = reviewPlugin != null,
-                            textPrimary = textPrimary,
-                            textSecondary = textSecondary,
-                            surface = surface,
-                            accent = accent,
-                            errorColor = errorColor,
-                            onClick = { onBookClick(item) },
-                            onShowDetails = { detailsBook = item },
-                            onLeaveReview = {
-                                reviewEditorTarget = ReviewEditorTarget(
-                                    bookId = item.id,
-                                    bookTitle = item.title.ifBlank { item.fileName },
-                                    authors = item.authors,
-                                    seriesName = item.series
-                                )
-                            },
-                            onViewReviews = { viewingMatchedBook = item },
-                            onShare = { onBookShare(item) },
-                            onRequestDelete = { deleteCandidate = item }
-                        )
+                        Box(
+                            modifier = if (index == 0) {
+                                Modifier.tutorialTarget(DefaultTutorialPlugin.TARGET_FIRST_BOOK)
+                            } else {
+                                Modifier
+                            }
+                        ) {
+                            BookCard(
+                                item = item,
+                                compact = cols >= 4,
+                                progressPercent = progress?.progressPercent,
+                                matchedReviews = matched,
+                                tokens = tokens,
+                                canReview = reviewPlugin != null,
+                                textPrimary = textPrimary,
+                                textSecondary = textSecondary,
+                                surface = surface,
+                                accent = accent,
+                                errorColor = errorColor,
+                                onClick = {
+                                    tutorialTargets?.notifyInteraction(DefaultTutorialPlugin.TARGET_FIRST_BOOK)
+                                    onBookClick(item)
+                                },
+                                onShowDetails = {
+                                    tutorialTargets?.notifyInteraction(DefaultTutorialPlugin.TARGET_FIRST_BOOK)
+                                    detailsBook = item
+                                },
+                                onLeaveReview = {
+                                    tutorialTargets?.notifyInteraction(DefaultTutorialPlugin.TARGET_FIRST_BOOK)
+                                    reviewEditorTarget = ReviewEditorTarget(
+                                        bookId = item.id,
+                                        bookTitle = item.title.ifBlank { item.fileName },
+                                        authors = item.authors,
+                                        seriesName = item.series
+                                    )
+                                },
+                                onViewReviews = { viewingMatchedBook = item },
+                                onShare = { onBookShare(item) },
+                                onRequestDelete = { deleteCandidate = item }
+                            )
+                        }
                     }
                 }
             }
@@ -865,6 +897,7 @@ private fun BookCard(
     var menuExpanded by remember { mutableStateOf(false) }
     val coverBitmap = rememberCoverBitmap(item.coverPath, maxDimPx = if (compact) 220 else 360)
 
+    val tutorialTargets = LocalTutorialTargets.current
     Box(modifier = Modifier.fillMaxWidth()) {
         Column(
             modifier = Modifier
@@ -872,7 +905,10 @@ private fun BookCard(
                 .clip(RoundedCornerShape(8.dp))
                 .combinedClickable(
                     onClick = onClick,
-                    onLongClick = { menuExpanded = true }
+                    onLongClick = {
+                        tutorialTargets?.notifyInteraction(DefaultTutorialPlugin.TARGET_FIRST_BOOK)
+                        menuExpanded = true
+                    }
                 )
         ) {
         Box(
@@ -1016,6 +1052,7 @@ private fun BookListRow(
     val coverBitmap = rememberCoverBitmap(item.coverPath, maxDimPx = 180)
     val shape = RoundedCornerShape(8.dp)
 
+    val tutorialTargets = LocalTutorialTargets.current
     Box(modifier = Modifier.fillMaxWidth()) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -1026,7 +1063,10 @@ private fun BookListRow(
                 .border(1.dp, textPrimary.copy(alpha = 0.12f), shape)
                 .combinedClickable(
                     onClick = onClick,
-                    onLongClick = { menuExpanded = true }
+                    onLongClick = {
+                        tutorialTargets?.notifyInteraction(DefaultTutorialPlugin.TARGET_FIRST_BOOK)
+                        menuExpanded = true
+                    }
                 )
                 .padding(10.dp)
         ) {
