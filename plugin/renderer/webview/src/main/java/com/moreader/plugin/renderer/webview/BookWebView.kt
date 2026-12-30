@@ -20,7 +20,9 @@ import com.moreader.core.ThemeTokens
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
+import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 private data class PendingChapterLoad(
     val index: Int,
@@ -35,6 +37,8 @@ class BookWebView(context: Context) : WebView(context) {
 
     private var document: BookDocument? = null
     private var theme: ThemeTokens? = null
+    private var cssBrightness: Float = 1.0f
+    private var baseBgColor: Int = 0xFF000000.toInt()
     internal var currentChapterIndex: Int = -1
         private set
     internal var isChapterLoading: Boolean = false
@@ -78,6 +82,15 @@ class BookWebView(context: Context) : WebView(context) {
     private var isAdjustingBrightness: Boolean = false
     private var lastBrightnessY: Float = 0f
     private var dragDirection: Int = 0 // 1 = вперёд (палец влево), -1 = назад (палец вправо)
+    private var pendingDragFraction: Float? = null
+    private var dragFrameScheduled: Boolean = false
+    private val dragFrameRunnable = Runnable {
+        dragFrameScheduled = false
+        val fraction = pendingDragFraction ?: return@Runnable
+        pendingDragFraction = null
+        val formatted = String.format(Locale.US, "%.4f", fraction)
+        evaluateJavascript("window.__moreader&&window.__moreader.setDrag($formatted);", null)
+    }
 
     init {
         // Без MATCH_PARENT Compose AndroidView отдаёт WRAP_CONTENT, из-за чего в Chromium 100vh == 0px
@@ -388,9 +401,36 @@ class BookWebView(context: Context) : WebView(context) {
         theme = tokens
         val readerBg = ReaderCssCodec.parseParams(tokens.readerCss).backgroundHex
         val resolved = ReaderCssCodec.parseHexColor(readerBg) ?: tokens.background
-        val bgColor = (resolved or 0xFF000000L).toInt()
-        bgPaint.color = bgColor
-        setBackgroundColor(bgColor)
+        baseBgColor = (resolved or 0xFF000000L).toInt()
+        applyDimmedNativeBackground()
+    }
+
+    fun setCssBrightness(factor: Float) {
+        val clamped = factor.coerceIn(0.01f, 1.0f)
+        if (abs(cssBrightness - clamped) < 0.0005f) return
+        cssBrightness = clamped
+        applyDimmedNativeBackground()
+        val brightnessCss = String.format(Locale.US, "%.3f", clamped)
+        val dimCss = String.format(Locale.US, "%.3f", (1.0f - clamped).coerceIn(0f, 0.99f))
+        evaluateJavascript(
+            "(function(){var r=document.documentElement;if(r){r.style.setProperty('--reader-brightness','$brightnessCss');r.style.setProperty('--reader-dim','$dimCss');}})();",
+            null
+        )
+    }
+
+    private fun applyDimmedNativeBackground() {
+        val dimmed = dimArgbColor(baseBgColor, cssBrightness)
+        bgPaint.color = dimmed
+        setBackgroundColor(dimmed)
+    }
+
+    private fun dimArgbColor(color: Int, factor: Float): Int {
+        if (factor >= 0.999f) return color
+        val a = color ushr 24
+        val r = (((color shr 16) and 0xFF) * factor).roundToInt().coerceIn(0, 255)
+        val g = (((color shr 8) and 0xFF) * factor).roundToInt().coerceIn(0, 255)
+        val b = ((color and 0xFF) * factor).roundToInt().coerceIn(0, 255)
+        return (a shl 24) or (r shl 16) or (g shl 8) or b
     }
 
     internal fun updateThemeLive(tokens: ThemeTokens, pinToLastPage: Boolean = false) {
@@ -502,10 +542,23 @@ class BookWebView(context: Context) : WebView(context) {
         if (dir == 1) currentPage + 1 < totalPages else currentPage > 0
 
     internal fun setDragFraction(fraction: Float) {
-        evaluateJavascript("window.__moreader && window.__moreader.setDrag($fraction);", null)
+        pendingDragFraction = fraction
+        if (!dragFrameScheduled) {
+            dragFrameScheduled = true
+            postOnAnimation(dragFrameRunnable)
+        }
+    }
+
+    internal fun cancelPendingDrag() {
+        pendingDragFraction = null
+        if (dragFrameScheduled) {
+            dragFrameScheduled = false
+            removeCallbacks(dragFrameRunnable)
+        }
     }
 
     internal fun animateToPageInChapter(targetPage: Int, durationMs: Int = PAGE_TURN_DURATION_MS) {
+        cancelPendingDrag()
         val clamped = targetPage.coerceIn(0, (totalPages - 1).coerceAtLeast(0))
         val changed = clamped != currentPage
         currentPage = clamped
@@ -702,6 +755,7 @@ class BookWebView(context: Context) : WebView(context) {
     }
 
     override fun onDetachedFromWindow() {
+        cancelPendingDrag()
         isAdjustingBrightness = false
         recycleVelocityTracker()
         super.onDetachedFromWindow()
@@ -719,6 +773,9 @@ class BookWebView(context: Context) : WebView(context) {
         val fg = tokens.textPrimary.toCssHex()
         val link = tokens.link.toCssHex()
         val themeCss = tokens.readerCss.replace("</style>", "", ignoreCase = true)
+        val safeBrightness = cssBrightness.coerceIn(0.01f, 1.0f)
+        val initialBrightness = String.format(Locale.US, "%.3f", safeBrightness)
+        val initialDim = String.format(Locale.US, "%.3f", (1.0f - safeBrightness).coerceIn(0f, 0.99f))
         val startFractionJs = startFraction?.toString() ?: "null"
         val startOffsetJs = startOffset?.toString() ?: "null"
 
@@ -731,11 +788,25 @@ class BookWebView(context: Context) : WebView(context) {
                     width: 100% !important;
                     height: 100% !important;
                     overflow: hidden !important;
+                    --reader-brightness: $initialBrightness;
+                    --reader-dim: $initialDim;
                     background-color: var(--reader-bg, var(--theme-fallback-bg, $bg)) !important;
                     -webkit-text-size-adjust: 100% !important;
                     -webkit-user-select: none !important;
                     user-select: none !important;
                     -webkit-touch-callout: none !important;
+                }
+                html::after {
+                    content: "" !important;
+                    position: fixed !important;
+                    top: 0 !important;
+                    right: 0 !important;
+                    bottom: 0 !important;
+                    left: 0 !important;
+                    background-color: #000000 !important;
+                    opacity: var(--reader-dim, 0) !important;
+                    pointer-events: none !important;
+                    z-index: 2147483647 !important;
                 }
                 body {
                     margin: 0 !important;
@@ -833,6 +904,11 @@ $themeCss
                         var body = document.body;
                         if (!body) return;
                         if (durationMs > 0) {
+                            // Фиксируем текущую позицию драга до включения transition,
+                            // чтобы Chromium всегда анимировал плавно от точки отпускания пальца
+                            if (!body.style.transition || body.style.transition.indexOf('none') === 0) {
+                                void window.getComputedStyle(body).transform;
+                            }
                             body.style.transition = 'transform ' + durationMs + 'ms cubic-bezier(0.22, 1, 0.36, 1)';
                         } else {
                             body.style.transition = 'none';

@@ -416,8 +416,95 @@ class BookWebViewInstrumentedTest {
         val sel = selRef.get()
         assertEquals("Drew", sel?.text)
 
+        // Verify live CSS dimming updates --reader-brightness and --reader-dim on documentElement
+        instrumentation.runOnMainSync {
+            view.setCssBrightness(0.25f)
+        }
+        val cssDimVal = evalUntil(
+            view,
+            "getComputedStyle(document.documentElement).getPropertyValue('--reader-dim').trim()"
+        ) { it.contains("0.750") }
+        assertTrue("Expected --reader-dim=0.750, got $cssDimVal", cssDimVal.contains("0.750"))
+
         instrumentation.runOnMainSync {
             view.destroy()
+        }
+    }
+
+    @Test
+    fun diagonalAndDirectionReversalSwipesTurnPagesReliably() {
+        val readerRef = AtomicReference<BookReaderView>()
+        val longParagraphs = (1..80).joinToString("\n") { i ->
+            "<p>Paragraph $i with enough words to span multiple pages reliably in the test viewport for swipe verification.</p>"
+        }
+        val multiPageDoc = BookDocument(
+            title = "Swipe Test Book",
+            rawAuthors = listOf("Tester"),
+            language = "en",
+            chapters = listOf(
+                BookChapter("ch1", "Chapter 1", "<html><body>$longParagraphs</body></html>")
+            )
+        )
+
+        instrumentation.runOnMainSync {
+            val reader = BookReaderView(context)
+            reader.measure(
+                android.view.View.MeasureSpec.makeMeasureSpec(1080, android.view.View.MeasureSpec.EXACTLY),
+                android.view.View.MeasureSpec.makeMeasureSpec(1920, android.view.View.MeasureSpec.EXACTLY)
+            )
+            reader.layout(0, 0, 1080, 1920)
+            reader.openBook(multiPageDoc, sampleTheme())
+            readerRef.set(reader)
+        }
+
+        val reader = readerRef.get()
+        evalUntil(reader.activeWebViewForTest(), "window.__moreader ? window.__moreader.relayout() : ''") {
+            val parts = it.trim('"').split(':')
+            parts.size == 2 && (parts[1].toIntOrNull() ?: 0) >= 3
+        }
+        // Default initial CSS dim on a newly created BookReaderView must be 0.000 (100% brightness), never 0.990
+        val initialDim = evalUntil(
+            reader.activeWebViewForTest(),
+            "getComputedStyle(document.documentElement).getPropertyValue('--reader-dim').trim()"
+        ) { it.contains("0.000") }
+        assertTrue("Expected initial --reader-dim=0.000, got $initialDim", initialDim.contains("0.000"))
+
+        // 1. Diagonal thumb swipe (~55 degrees from horizontal: dx=-220, dy=-300) must turn to page 1
+        instrumentation.runOnMainSync {
+            val t0 = android.os.SystemClock.uptimeMillis()
+            val down = android.view.MotionEvent.obtain(t0, t0, android.view.MotionEvent.ACTION_DOWN, 760f, 1300f, 0)
+            val m1 = android.view.MotionEvent.obtain(t0, t0 + 30, android.view.MotionEvent.ACTION_MOVE, 690f, 1200f, 0)
+            val m2 = android.view.MotionEvent.obtain(t0, t0 + 60, android.view.MotionEvent.ACTION_MOVE, 610f, 1100f, 0)
+            val m3 = android.view.MotionEvent.obtain(t0, t0 + 90, android.view.MotionEvent.ACTION_MOVE, 540f, 1000f, 0)
+            val up = android.view.MotionEvent.obtain(t0, t0 + 110, android.view.MotionEvent.ACTION_UP, 540f, 1000f, 0)
+            reader.onTouchEvent(down)
+            reader.onTouchEvent(m1)
+            reader.onTouchEvent(m2)
+            reader.onTouchEvent(m3)
+            reader.onTouchEvent(up)
+            down.recycle(); m1.recycle(); m2.recycle(); m3.recycle(); up.recycle()
+        }
+        assertEquals(1, reader.activeWebViewForTest().currentPage)
+
+        // 2. Slight initial wiggle right (+35px), then swipe left (-260px) must NOT stick at 0 and must advance to page 2
+        instrumentation.runOnMainSync {
+            val t0 = android.os.SystemClock.uptimeMillis()
+            val down = android.view.MotionEvent.obtain(t0, t0, android.view.MotionEvent.ACTION_DOWN, 700f, 1000f, 0)
+            val m1 = android.view.MotionEvent.obtain(t0, t0 + 20, android.view.MotionEvent.ACTION_MOVE, 735f, 1000f, 0)
+            val m2 = android.view.MotionEvent.obtain(t0, t0 + 50, android.view.MotionEvent.ACTION_MOVE, 600f, 1010f, 0)
+            val m3 = android.view.MotionEvent.obtain(t0, t0 + 80, android.view.MotionEvent.ACTION_MOVE, 440f, 1015f, 0)
+            val up = android.view.MotionEvent.obtain(t0, t0 + 100, android.view.MotionEvent.ACTION_UP, 440f, 1015f, 0)
+            reader.onTouchEvent(down)
+            reader.onTouchEvent(m1)
+            reader.onTouchEvent(m2)
+            reader.onTouchEvent(m3)
+            reader.onTouchEvent(up)
+            down.recycle(); m1.recycle(); m2.recycle(); m3.recycle(); up.recycle()
+        }
+        assertEquals(2, reader.activeWebViewForTest().currentPage)
+
+        instrumentation.runOnMainSync {
+            reader.destroyViews()
         }
     }
 

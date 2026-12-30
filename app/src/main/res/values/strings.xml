@@ -272,4 +272,5 @@
     <string name="opds_tor_proxy_port">Proxy port</string>
     <string name="opds_tor_proxy_reset">Orbot defaults</string>
     <string name="opds_tor_proxy_hint">Default Orbot ports: SOCKS5 — 9050, HTTP — 8118</string>
+    <string name="settings_volume_keys_turn_pages">Turn pages with volume keys</string>
 </resources>

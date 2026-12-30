@@ -273,4 +273,5 @@
     <string name="opds_tor_proxy_port">Порт проксі</string>
     <string name="opds_tor_proxy_reset">Типові для Orbot</string>
     <string name="opds_tor_proxy_hint">Типові порти Orbot: SOCKS5 — 9050, HTTP — 8118</string>
+    <string name="settings_volume_keys_turn_pages">Гортати сторінки кнопками гучності</string>
 </resources>

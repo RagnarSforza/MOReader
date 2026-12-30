@@ -74,7 +74,8 @@ class PersistenceAndSyncInstrumentedTest {
                 showActionBar = false,
                 brightnessSwipeEnabled = false,
                 customBrightness = 0.42f,
-                keepScreenOn = true
+                keepScreenOn = true,
+                volumeKeysTurnPages = true
             ),
             library = LibrarySettings(
                 scanOnStartup = false,
@@ -477,18 +478,38 @@ class PersistenceAndSyncInstrumentedTest {
     fun brightnessControllerClampsNormalizesAndFormatsPercent() {
         assertEquals(0.75f, BrightnessController.applyDelta(0.50f, 0.25f), 0.0001f)
         assertEquals(BrightnessController.MAX_BRIGHTNESS, BrightnessController.applyDelta(0.90f, 0.50f), 0.0001f)
-        assertEquals(BrightnessController.MIN_BRIGHTNESS, BrightnessController.applyDelta(0.10f, -0.50f), 0.0001f)
+        // Going below 1% hardware enters the 99% CSS dimming zone down to MIN_BRIGHTNESS (-0.98f)
+        assertEquals(-0.40f, BrightnessController.applyDelta(0.10f, -0.50f), 0.0001f)
+        assertEquals(BrightnessController.MIN_BRIGHTNESS, BrightnessController.applyDelta(-0.50f, -0.80f), 0.0001f)
 
-        assertEquals(1, BrightnessController.toPercent(0.001f))
+        // Hardware zone (1%..100%) -> CSS brightness stays 1.0
+        assertEquals(1, BrightnessController.toPercent(0.01f))
         assertEquals(50, BrightnessController.toPercent(0.5f))
         assertEquals(100, BrightnessController.toPercent(1.5f))
+        assertEquals(1.0f, BrightnessController.cssBrightness(0.01f), 0.0001f)
+        assertEquals(0.50f, BrightnessController.windowBrightness(0.50f), 0.0001f)
 
-        assertEquals(BrightnessController.MIN_BRIGHTNESS, BrightnessController.normalizeSystemBrightness(0, 255), 0.0001f)
+        // CSS dimming zone below 1% hardware: hardware pins at 0.01f, CSS dims another 99% (to 0.01f)
+        assertEquals(BrightnessController.MIN_HARDWARE_BRIGHTNESS, BrightnessController.windowBrightness(-0.49f), 0.0001f)
+        assertEquals(0.99f, BrightnessController.cssBrightness(0.00f), 0.0001f)
+        assertEquals(0.50f, BrightnessController.cssBrightness(-0.49f), 0.0001f)
+        assertEquals(0.01f, BrightnessController.cssBrightness(BrightnessController.MIN_BRIGHTNESS), 0.0001f)
+        assertEquals(-1, BrightnessController.toPercent(0.00f))
+        assertEquals(-50, BrightnessController.toPercent(-0.49f))
+        assertEquals(-99, BrightnessController.toPercent(BrightnessController.MIN_BRIGHTNESS))
+        assertEquals(-99, BrightnessController.toPercent(-5.0f))
+
+        // Persist extended negative CSS brightness in JsonSettingsStore
+        val store = JsonSettingsStore(testContext)
+        store.save(AppSettings(appearance = AppearanceSettings(customBrightness = -0.64f)))
+        assertEquals(-0.64f, store.load().appearance.customBrightness!!, 0.0001f)
+
+        assertEquals(BrightnessController.MIN_HARDWARE_BRIGHTNESS, BrightnessController.normalizeSystemBrightness(0, 255), 0.0001f)
         assertEquals(1.0f, BrightnessController.normalizeSystemBrightness(255, 255), 0.0001f)
         assertEquals(0.5f, BrightnessController.normalizeSystemBrightness(2048, 4096), 0.001f)
 
         val sys = BrightnessController.readSystemBrightness(baseContext)
-        assertTrue("System brightness out of range: $sys", sys in BrightnessController.MIN_BRIGHTNESS..BrightnessController.MAX_BRIGHTNESS)
+        assertTrue("System brightness out of range: $sys", sys in BrightnessController.MIN_HARDWARE_BRIGHTNESS..BrightnessController.MAX_BRIGHTNESS)
     }
 
     private fun sampleFb2(

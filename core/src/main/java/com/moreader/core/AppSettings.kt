@@ -9,7 +9,8 @@ data class AppearanceSettings(
     val showActionBar: Boolean = true,
     val brightnessSwipeEnabled: Boolean = true,
     val customBrightness: Float? = null,
-    val keepScreenOn: Boolean = true
+    val keepScreenOn: Boolean = true,
+    val volumeKeysTurnPages: Boolean = false
 )
 
 // --- 2. Библиотека ---

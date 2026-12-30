@@ -561,6 +561,15 @@ private fun AppearanceSectionContent(
             fg = fg,
             accent = accent
         ) { onSettingsChange(settings.copy(appearance = settings.appearance.copy(keepScreenOn = it))) }
+
+        GroupDivider(fg)
+
+        ToggleRow(
+            title = stringResource(R.string.settings_volume_keys_turn_pages),
+            checked = settings.appearance.volumeKeysTurnPages,
+            fg = fg,
+            accent = accent
+        ) { onSettingsChange(settings.copy(appearance = settings.appearance.copy(volumeKeysTurnPages = it))) }
     }
 }
 

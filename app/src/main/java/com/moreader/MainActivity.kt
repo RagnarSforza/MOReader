@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
 import android.util.Log
+import android.view.KeyEvent
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -104,6 +105,31 @@ class MainActivity : ComponentActivity() {
     private var desiredShowStatusBar: Boolean = true
     private var desiredShowActionBar: Boolean = true
     private var desiredWindowBrightness: Float? = null
+    private var volumeKeyPageTurnHandler: ((direction: Int) -> Boolean)? = null
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        val handler = volumeKeyPageTurnHandler
+        if (handler != null &&
+            (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == KeyEvent.KEYCODE_VOLUME_UP)
+        ) {
+            if ((event?.repeatCount ?: 0) == 0) {
+                val direction = if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) 1 else -1
+                handler(direction)
+            }
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
+        val handler = volumeKeyPageTurnHandler
+        if (handler != null &&
+            (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == KeyEvent.KEYCODE_VOLUME_UP)
+        ) {
+            return true
+        }
+        return super.onKeyUp(keyCode, event)
+    }
 
     private fun reapplyDesiredWindowBrightness() {
         val target = desiredWindowBrightness
@@ -324,6 +350,12 @@ class MainActivity : ComponentActivity() {
                     desiredWindowBrightness = customWindowBrightness
                     reapplyDesiredWindowBrightness()
                 }
+            }
+
+            val activeCssBrightness = if (settings.appearance.brightnessSwipeEnabled) {
+                customWindowBrightness?.let { BrightnessController.cssBrightness(it) } ?: 1.0f
+            } else {
+                1.0f
             }
 
             val handleBrightnessDragStart: () -> Unit = {
@@ -737,14 +769,23 @@ class MainActivity : ComponentActivity() {
                             val readerCssParams = remember(tokens.readerCss) {
                                 ReaderCssCodec.parseParams(tokens.readerCss)
                             }
-                            val readerBgColor = remember(readerCssParams.backgroundHex, tokens.background) {
-                                Color(ReaderCssCodec.parseHexColor(readerCssParams.backgroundHex) ?: tokens.background)
+                            val readerBgColor = remember(readerCssParams.backgroundHex, tokens.background, activeCssBrightness) {
+                                dimComposeColor(
+                                    Color(ReaderCssCodec.parseHexColor(readerCssParams.backgroundHex) ?: tokens.background),
+                                    activeCssBrightness
+                                )
                             }
-                            val readerTextColor = remember(readerCssParams.textHex, tokens.textSecondary) {
-                                Color(ReaderCssCodec.parseHexColor(readerCssParams.textHex) ?: tokens.textSecondary)
+                            val readerTextColor = remember(readerCssParams.textHex, tokens.textSecondary, activeCssBrightness) {
+                                dimComposeColor(
+                                    Color(ReaderCssCodec.parseHexColor(readerCssParams.textHex) ?: tokens.textSecondary),
+                                    activeCssBrightness
+                                )
                             }
-                            val readerAccentColor = remember(readerCssParams.buttonBgHex, tokens.accent) {
-                                Color(ReaderCssCodec.parseHexColor(readerCssParams.buttonBgHex) ?: tokens.accent)
+                            val readerAccentColor = remember(readerCssParams.buttonBgHex, tokens.accent, activeCssBrightness) {
+                                dimComposeColor(
+                                    Color(ReaderCssCodec.parseHexColor(readerCssParams.buttonBgHex) ?: tokens.accent),
+                                    activeCssBrightness
+                                )
                             }
 
                             val matchedLibraryBook = remember(shelf, active.bookId, active.fileUri) {
@@ -769,6 +810,31 @@ class MainActivity : ComponentActivity() {
                                 var readerToast by remember { mutableStateOf<String?>(null) }
                                 val textActionPlugins = remember(host) { host.getTextActionPlugins() }
                                 val bookmarkPlugin = remember(host) { host.getActiveBookmarkPlugin() }
+
+                                val canTurnPagesWithVolume = settings.appearance.volumeKeysTurnPages &&
+                                    !bookmarksListVisible &&
+                                    translationState == null &&
+                                    tappedBookmark == null
+
+                                DisposableEffect(canTurnPagesWithVolume, readerViewRef) {
+                                    if (canTurnPagesWithVolume && readerViewRef != null) {
+                                        volumeKeyPageTurnHandler = { direction ->
+                                            val view = readerViewRef
+                                            if (view != null) {
+                                                readerOverlayVisible = false
+                                                if (direction > 0) view.nextPage() else view.prevPage()
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        }
+                                    } else {
+                                        volumeKeyPageTurnHandler = null
+                                    }
+                                    onDispose {
+                                        volumeKeyPageTurnHandler = null
+                                    }
+                                }
 
                                 LaunchedEffect(active.bookId, bookmarkPlugin) {
                                     if (bookmarkPlugin != null) {
@@ -905,10 +971,17 @@ class MainActivity : ComponentActivity() {
                                                     BookReaderView(ctx).apply {
                                                         readerViewRef = this
                                                         keepScreenOn = settings.appearance.keepScreenOn
+                                                        setCssBrightness(activeCssBrightness)
                                                         onBottomCenterTap = { toggleReaderOverlay() }
                                                         brightnessSwipeEnabled = settings.appearance.brightnessSwipeEnabled
                                                         onBrightnessDragStart = handleBrightnessDragStart
-                                                        onBrightnessDelta = handleBrightnessDelta
+                                                        onBrightnessDelta = { delta ->
+                                                            handleBrightnessDelta(delta)
+                                                            val updatedLevel = customWindowBrightness
+                                                            if (updatedLevel != null) {
+                                                                setCssBrightness(BrightnessController.cssBrightness(updatedLevel))
+                                                            }
+                                                        }
                                                         onBrightnessDragEnd = handleBrightnessDragEnd
                                                         chapterBookmarksProvider = bookmarksProvider
                                                         onSelectionChanged = selectionChangedHandler
@@ -949,11 +1022,18 @@ class MainActivity : ComponentActivity() {
                                                 update = { view ->
                                                     readerViewRef = view
                                                     view.updateTheme(tokens)
+                                                    view.setCssBrightness(activeCssBrightness)
                                                     view.keepScreenOn = settings.appearance.keepScreenOn
                                                     view.onBottomCenterTap = { toggleReaderOverlay() }
                                                     view.brightnessSwipeEnabled = settings.appearance.brightnessSwipeEnabled
                                                     view.onBrightnessDragStart = handleBrightnessDragStart
-                                                    view.onBrightnessDelta = handleBrightnessDelta
+                                                    view.onBrightnessDelta = { delta ->
+                                                        handleBrightnessDelta(delta)
+                                                        val updatedLevel = customWindowBrightness
+                                                        if (updatedLevel != null) {
+                                                            view.setCssBrightness(BrightnessController.cssBrightness(updatedLevel))
+                                                        }
+                                                    }
                                                     view.onBrightnessDragEnd = handleBrightnessDragEnd
                                                     view.chapterBookmarksProvider = bookmarksProvider
                                                     view.onSelectionChanged = selectionChangedHandler
@@ -968,6 +1048,17 @@ class MainActivity : ComponentActivity() {
 
                                             brightnessOverlayValue?.let { level ->
                                                 val percent = BrightnessController.toPercent(level)
+                                                val isCssZone = BrightnessController.isCssDimmed(level)
+                                                val barFraction = if (isCssZone) {
+                                                    BrightnessController.cssBrightness(level)
+                                                } else {
+                                                    level.coerceIn(0.01f, 1f)
+                                                }
+                                                val indicatorDim = if (isCssZone) {
+                                                    BrightnessController.cssBrightness(level).coerceAtLeast(0.35f)
+                                                } else {
+                                                    1f
+                                                }
                                                 Column(
                                                     horizontalAlignment = Alignment.CenterHorizontally,
                                                     verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -975,14 +1066,25 @@ class MainActivity : ComponentActivity() {
                                                         .align(Alignment.CenterStart)
                                                         .padding(start = 16.dp)
                                                         .clip(RoundedCornerShape(16.dp))
-                                                        .background(Color(tokens.surface).copy(alpha = 0.90f))
+                                                        .background(
+                                                            dimComposeColor(Color(tokens.surface), indicatorDim)
+                                                                .copy(alpha = 0.90f)
+                                                        )
                                                         .border(
                                                             1.dp,
-                                                            Color(tokens.accent).copy(alpha = 0.45f),
+                                                            dimComposeColor(Color(tokens.accent), indicatorDim)
+                                                                .copy(alpha = 0.45f),
                                                             RoundedCornerShape(16.dp)
                                                         )
                                                         .padding(horizontal = 10.dp, vertical = 12.dp)
                                                 ) {
+                                                    if (isCssZone) {
+                                                        Text(
+                                                            text = "CSS",
+                                                            color = dimComposeColor(Color(tokens.textSecondary), indicatorDim),
+                                                            fontSize = 9.sp
+                                                        )
+                                                    }
                                                     Box(
                                                         contentAlignment = Alignment.BottomCenter,
                                                         modifier = Modifier
@@ -994,14 +1096,19 @@ class MainActivity : ComponentActivity() {
                                                         Box(
                                                             modifier = Modifier
                                                                 .fillMaxWidth()
-                                                                .fillMaxHeight(level.coerceIn(0.01f, 1f))
+                                                                .fillMaxHeight(barFraction.coerceIn(0.01f, 1f))
                                                                 .clip(RoundedCornerShape(3.dp))
-                                                                .background(Color(tokens.accent))
+                                                                .background(
+                                                                    dimComposeColor(
+                                                                        Color(tokens.accent),
+                                                                        if (isCssZone) indicatorDim * 0.75f else 1f
+                                                                    )
+                                                                )
                                                         )
                                                     }
                                                     Text(
                                                         text = "$percent%",
-                                                        color = Color(tokens.textPrimary),
+                                                        color = dimComposeColor(Color(tokens.textPrimary), indicatorDim),
                                                         fontSize = 11.sp
                                                     )
                                                 }
@@ -1455,4 +1562,15 @@ private fun inferShareMimeType(fileName: String): String {
         lower.endsWith(".txt") -> "text/plain"
         else -> "*/*"
     }
+}
+
+private fun dimComposeColor(color: Color, factor: Float): Color {
+    val clamped = factor.coerceIn(0.01f, 1f)
+    if (clamped >= 0.999f) return color
+    return Color(
+        red = (color.red * clamped).coerceIn(0f, 1f),
+        green = (color.green * clamped).coerceIn(0f, 1f),
+        blue = (color.blue * clamped).coerceIn(0f, 1f),
+        alpha = color.alpha
+    )
 }

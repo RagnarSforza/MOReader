@@ -36,13 +36,14 @@ class BookReaderView(context: Context) : FrameLayout(context) {
 
     private enum class DraggingHandle { NONE, START, END }
 
+    private var document: BookDocument? = null
+    private var theme: ThemeTokens? = null
+    private var cssBrightness: Float = 1.0f
+    private var currentChapterIndex: Int = 0
+
     private var prevView: BookWebView = createSlot()
     private var currentView: BookWebView = createSlot()
     private var nextView: BookWebView = createSlot()
-
-    private var document: BookDocument? = null
-    private var theme: ThemeTokens? = null
-    private var currentChapterIndex: Int = 0
 
     var onBottomCenterTap: (() -> Unit)? = null
     var onPositionChanged: ((chapterIndex: Int, pageIndex: Int, totalPagesInChapter: Int) -> Unit)? = null
@@ -57,6 +58,8 @@ class BookReaderView(context: Context) : FrameLayout(context) {
     private val density: Float = resources.displayMetrics.density
     private val viewConfig = ViewConfiguration.get(context)
     private val touchSlop: Float = viewConfig.scaledTouchSlop.toFloat()
+    private val pageDragSlop: Float = (touchSlop * 0.65f).coerceAtLeast(6f * density)
+    private val longPressCancelSlop: Float = (touchSlop * 0.6f).coerceAtLeast(5f * density)
     private val minFlingVelocity: Float = viewConfig.scaledMinimumFlingVelocity.toFloat()
     private val minBrightnessEdgePx: Float = 56f * density
     private val longPressTimeoutMs: Long = ViewConfiguration.getLongPressTimeout().toLong()
@@ -77,8 +80,11 @@ class BookReaderView(context: Context) : FrameLayout(context) {
     private val tempRectF = RectF()
 
     private var velocityTracker: VelocityTracker? = null
+    private var activePointerId: Int = MotionEvent.INVALID_POINTER_ID
     private var downX: Float = 0f
     private var downY: Float = 0f
+    private var downTimeMs: Long = 0L
+    private var dragAnchorX: Float = 0f
     private var dragOffsetX: Float = 0f
     private var dragDirection: Int = 0 // 1 = вперёд (палец влево), -1 = назад (палец вправо)
     private var isDraggingPage: Boolean = false
@@ -120,6 +126,7 @@ class BookReaderView(context: Context) : FrameLayout(context) {
 
     private fun createSlot(): BookWebView = BookWebView(context).apply {
         hostedInReaderPager = true
+        setCssBrightness(cssBrightness)
         onPositionChanged = { ch, page, total ->
             if (this === currentView) {
                 this@BookReaderView.onPositionChanged?.invoke(ch, page, total)
@@ -238,6 +245,14 @@ class BookReaderView(context: Context) : FrameLayout(context) {
         nextView.updateThemeLive(newTokens, pinToLastPage = false)
     }
 
+    fun setCssBrightness(factor: Float) {
+        val clamped = factor.coerceIn(0.01f, 1.0f)
+        cssBrightness = clamped
+        prevView.setCssBrightness(clamped)
+        currentView.setCssBrightness(clamped)
+        nextView.setCssBrightness(clamped)
+    }
+
     fun refreshBookmarks() {
         val provider = chapterBookmarksProvider ?: return
         listOf(currentView, prevView, nextView).forEach { slot ->
@@ -336,84 +351,172 @@ class BookReaderView(context: Context) : FrameLayout(context) {
 
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                downX = event.x
-                downY = event.y
+                activePointerId = event.getPointerId(0)
+                downX = event.getX(0)
+                downY = event.getY(0)
+                downTimeMs = event.eventTime
+                dragAnchorX = downX
                 dragOffsetX = 0f
                 dragDirection = 0
                 isDraggingPage = false
                 isChapterBoundaryDrag = false
                 isAdjustingBrightness = false
                 longPressTriggered = false
-                lastBrightnessY = event.y
+                lastBrightnessY = downY
                 removeCallbacks(longPressRunnable)
                 postDelayed(longPressRunnable, longPressTimeoutMs)
             }
 
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                // Случайное касание вторым пальцем/ладонью отменяет лонгтап, но не сбивает активный свайп
+                removeCallbacks(longPressRunnable)
+            }
+
+            MotionEvent.ACTION_POINTER_UP -> {
+                val pointerIndex = event.actionIndex
+                val pointerId = event.getPointerId(pointerIndex)
+                if (pointerId == activePointerId) {
+                    val newIndex = if (pointerIndex == 0) 1 else 0
+                    if (newIndex < event.pointerCount) {
+                        val oldX = event.getX(pointerIndex)
+                        val newX = event.getX(newIndex)
+                        activePointerId = event.getPointerId(newIndex)
+                        dragAnchorX += (newX - oldX)
+                        lastBrightnessY = event.getY(newIndex)
+                    }
+                }
+            }
+
             MotionEvent.ACTION_MOVE -> {
                 if (longPressTriggered) return true
-                val dx = event.x - downX
-                val dy = event.y - downY
+                val pointerIndex = if (activePointerId != MotionEvent.INVALID_POINTER_ID) {
+                    event.findPointerIndex(activePointerId)
+                } else {
+                    0
+                }
+                if (pointerIndex < 0 || pointerIndex >= event.pointerCount) return true
 
-                if (abs(dx) > touchSlop || abs(dy) > touchSlop) {
+                val x = event.getX(pointerIndex)
+                val y = event.getY(pointerIndex)
+                val dx = x - downX
+                val dy = y - downY
+
+                if (abs(dx) > longPressCancelSlop || abs(dy) > longPressCancelSlop) {
                     removeCallbacks(longPressRunnable)
                 }
 
                 if (!isDraggingPage && !isAdjustingBrightness) {
                     val brightnessEdgeWidth = maxOf(minBrightnessEdgePx, width * 0.15f)
-                    if (brightnessSwipeEnabled &&
-                        downX <= brightnessEdgeWidth &&
+                    val inBrightnessEdge = brightnessSwipeEnabled && downX <= brightnessEdgeWidth
+                    if (inBrightnessEdge &&
                         abs(dy) > touchSlop &&
-                        abs(dy) > abs(dx)
+                        abs(dy) > abs(dx) * 1.25f
                     ) {
                         parent?.requestDisallowInterceptTouchEvent(true)
                         isAdjustingBrightness = true
-                        lastBrightnessY = event.y
+                        lastBrightnessY = y
                         onBrightnessDragStart?.invoke()
-                    } else if (abs(dx) > touchSlop && abs(dx) > abs(dy)) {
-                        val dir = if (dx < 0) 1 else -1
-                        val canInChapter = currentView.canMoveInChapter(dir)
-                        val canCrossChapter = !canInChapter && hasChapter(currentChapterIndex + dir)
-                        if (!canInChapter && !canCrossChapter) return true
+                    } else {
+                        // Вне полосы яркости нет вертикального скролла — принимаем диагональные
+                        // свайпы большим пальцем до ~66° от горизонтали, без пропуска жеста
+                        val slopeRatio = if (inBrightnessEdge) 0.8f else 0.45f
+                        if (abs(dx) >= pageDragSlop && abs(dx) >= abs(dy) * slopeRatio) {
+                            val dir = if (dx < 0f) 1 else -1
+                            val canInChapter = currentView.canMoveInChapter(dir)
+                            val canCrossChapter = !canInChapter && hasChapter(currentChapterIndex + dir)
+                            val canOpposite = currentView.canMoveInChapter(-dir) || hasChapter(currentChapterIndex - dir)
+                            if (!canInChapter && !canCrossChapter && !canOpposite) return true
 
-                        parent?.requestDisallowInterceptTouchEvent(true)
-                        isDraggingPage = true
-                        dragDirection = dir
-                        isChapterBoundaryDrag = canCrossChapter
-                        if (isChapterBoundaryDrag) {
-                            prepareBoundaryVisuals(dir)
+                            parent?.requestDisallowInterceptTouchEvent(true)
+                            isDraggingPage = true
+                            // Начинаем сдвиг плавно от текущей точки пальца (без рывка на накопленный dx)
+                            dragAnchorX = x
+                            dragOffsetX = 0f
+                            dragDirection = dir
+                            isChapterBoundaryDrag = canCrossChapter
+                            if (isChapterBoundaryDrag) {
+                                prepareBoundaryVisuals(dir)
+                            }
                         }
                     }
                 }
 
                 if (isAdjustingBrightness) {
                     val dragSpan = (height * 0.65f).coerceAtLeast(1f)
-                    val stepDelta = (lastBrightnessY - event.y) / dragSpan
-                    lastBrightnessY = event.y
+                    val stepDelta = (lastBrightnessY - y) / dragSpan
+                    lastBrightnessY = y
                     if (stepDelta != 0f) {
                         onBrightnessDelta?.invoke(stepDelta)
                     }
                 } else if (isDraggingPage) {
                     val w = width.toFloat().coerceAtLeast(1f)
-                    dragOffsetX = if (dragDirection == 1) {
-                        dx.coerceIn(-w, 0f)
-                    } else {
-                        dx.coerceIn(0f, w)
+                    val rawOffset = (x - dragAnchorX).coerceIn(-w, w)
+                    val currentDir = when {
+                        rawOffset < -0.5f -> 1
+                        rawOffset > 0.5f -> -1
+                        else -> dragDirection
                     }
-                    if (isChapterBoundaryDrag) {
-                        applyBoundaryTranslations(dragDirection, dragOffsetX)
+                    val canInChapter = currentView.canMoveInChapter(currentDir)
+                    val canCrossChapter = !canInChapter && hasChapter(currentChapterIndex + currentDir)
+
+                    // Если пользователь развернул палец через ноль — перестраиваем режим без залипания
+                    if (currentDir != dragDirection) {
+                        if (isChapterBoundaryDrag) {
+                            resetSlotTranslations()
+                            syncSlotRolesAndVisibility()
+                        } else {
+                            currentView.cancelPendingDrag()
+                            currentView.setDragFraction(0f)
+                        }
+                        dragDirection = currentDir
+                        isChapterBoundaryDrag = canCrossChapter
+                        if (isChapterBoundaryDrag) {
+                            prepareBoundaryVisuals(currentDir)
+                        }
+                    } else if (!isChapterBoundaryDrag && canCrossChapter) {
+                        currentView.cancelPendingDrag()
+                        isChapterBoundaryDrag = true
+                        prepareBoundaryVisuals(currentDir)
+                    }
+
+                    if (!canInChapter && !canCrossChapter) {
+                        dragOffsetX = 0f
+                        if (isChapterBoundaryDrag) {
+                            applyBoundaryTranslations(dragDirection, 0f)
+                        } else {
+                            currentView.setDragFraction(0f)
+                        }
                     } else {
-                        currentView.setDragFraction(dragOffsetX / w)
+                        dragOffsetX = rawOffset
+                        if (isChapterBoundaryDrag) {
+                            applyBoundaryTranslations(dragDirection, dragOffsetX)
+                        } else {
+                            currentView.setDragFraction(dragOffsetX / w)
+                        }
                     }
                 }
             }
 
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 removeCallbacks(longPressRunnable)
+                val pointerIndex = if (activePointerId != MotionEvent.INVALID_POINTER_ID) {
+                    event.findPointerIndex(activePointerId)
+                } else {
+                    0
+                }
+                val endX = if (pointerIndex in 0 until event.pointerCount) event.getX(pointerIndex) else event.x
+                val endY = if (pointerIndex in 0 until event.pointerCount) event.getY(pointerIndex) else event.y
+                val elapsedMs = (event.eventTime - downTimeMs).coerceAtLeast(1L)
                 val vx = velocityTracker?.let { vt ->
                     vt.computeCurrentVelocity(1000)
-                    vt.xVelocity
+                    if (activePointerId != MotionEvent.INVALID_POINTER_ID) {
+                        vt.getXVelocity(activePointerId)
+                    } else {
+                        vt.xVelocity
+                    }
                 } ?: 0f
                 recycleVelocityTracker()
+                activePointerId = MotionEvent.INVALID_POINTER_ID
 
                 if (longPressTriggered) {
                     longPressTriggered = false
@@ -425,44 +528,61 @@ class BookReaderView(context: Context) : FrameLayout(context) {
                     onBrightnessDragEnd?.invoke()
                 } else if (isDraggingPage) {
                     val w = width.toFloat().coerceAtLeast(1f)
-                    val isFlingCommit = (dragDirection == 1 && vx < -minFlingVelocity) ||
-                        (dragDirection == -1 && vx > minFlingVelocity)
+                    val totalDx = endX - downX
+                    val avgVx = totalDx * 1000f / elapsedMs
+                    val effectiveDir = when {
+                        dragOffsetX < -0.5f -> 1
+                        dragOffsetX > 0.5f -> -1
+                        totalDx < -pageDragSlop -> 1
+                        totalDx > pageDragSlop -> -1
+                        else -> dragDirection
+                    }
+                    val canCommitDir = effectiveDir != 0 &&
+                        (currentView.canMoveInChapter(effectiveDir) || hasChapter(currentChapterIndex + effectiveDir))
+                    val fastFlingThreshold = minFlingVelocity * 0.75f
+                    val isFlingCommit = (effectiveDir == 1 && (vx < -fastFlingThreshold || (elapsedMs <= 280L && avgVx < -minFlingVelocity * 0.8f))) ||
+                        (effectiveDir == -1 && (vx > fastFlingThreshold || (elapsedMs <= 280L && avgVx > minFlingVelocity * 0.8f)))
                     val commit = event.actionMasked == MotionEvent.ACTION_UP &&
-                        (abs(dragOffsetX) >= w * 0.2f || isFlingCommit)
+                        canCommitDir &&
+                        (abs(dragOffsetX) >= w * 0.14f || (abs(totalDx) >= pageDragSlop && isFlingCommit))
 
                     if (isChapterBoundaryDrag) {
-                        animateChapterBoundary(dragDirection, dragOffsetX, commit)
+                        animateChapterBoundary(effectiveDir, dragOffsetX, commit)
                     } else {
-                        val target = if (commit) currentView.currentPage + dragDirection else currentView.currentPage
+                        val target = if (commit) currentView.currentPage + effectiveDir else currentView.currentPage
                         val remainingFraction = if (commit) {
-                            (1f - abs(dragOffsetX) / w).coerceIn(0.25f, 1f)
+                            (1f - abs(dragOffsetX) / w).coerceIn(0.22f, 1f)
                         } else {
-                            (abs(dragOffsetX) / w).coerceIn(0.25f, 1f)
+                            (abs(dragOffsetX) / w).coerceIn(0.22f, 1f)
                         }
-                        val duration = (BookWebView.PAGE_TURN_DURATION_MS * remainingFraction).toInt().coerceAtLeast(90)
+                        val speedScale = if (abs(vx) > minFlingVelocity * 2f) 0.75f else 1f
+                        val duration = (BookWebView.PAGE_TURN_DURATION_MS * remainingFraction * speedScale)
+                            .roundToInt()
+                            .coerceIn(100, BookWebView.PAGE_TURN_DURATION_MS)
                         currentView.animateToPageInChapter(target, duration)
                     }
                     isDraggingPage = false
                     isChapterBoundaryDrag = false
                     dragOffsetX = 0f
                     dragDirection = 0
-                } else if (
-                    event.actionMasked == MotionEvent.ACTION_UP &&
-                    abs(event.x - downX) < touchSlop &&
-                    abs(event.y - downY) < touchSlop
-                ) {
-                    val tapX = event.x
-                    val tapY = event.y
-                    if (currentView.hasBookmarks && onBookmarkTapped != null) {
-                        currentView.hitTestBookmark(tapX, tapY) { hit ->
-                            if (hit != null) {
-                                onBookmarkTapped?.invoke(hit)
-                            } else {
-                                dispatchStandardTap(tapX, tapY)
+                } else if (event.actionMasked == MotionEvent.ACTION_UP) {
+                    val totalDx = endX - downX
+                    val totalDy = endY - downY
+                    if (abs(totalDx) < touchSlop && abs(totalDy) < touchSlop) {
+                        if (currentView.hasBookmarks && onBookmarkTapped != null) {
+                            currentView.hitTestBookmark(endX, endY) { hit ->
+                                if (hit != null) {
+                                    onBookmarkTapped?.invoke(hit)
+                                } else {
+                                    dispatchStandardTap(endX, endY)
+                                }
                             }
+                        } else {
+                            dispatchStandardTap(endX, endY)
                         }
-                    } else {
-                        dispatchStandardTap(tapX, tapY)
+                    } else if (abs(totalDx) >= pageDragSlop && abs(totalDx) >= abs(totalDy) * 0.55f) {
+                        // Сверхкороткий быстрый флик, завершившийся до старта drag — не игнорируем
+                        if (totalDx < 0f) nextPage() else prevPage()
                     }
                 }
             }

@@ -49,6 +49,7 @@ class JsonSettingsStore(context: Context) : SettingsStore {
             put("brightnessSwipeEnabled", s.appearance.brightnessSwipeEnabled)
             s.appearance.customBrightness?.let { put("customBrightness", it.toDouble()) }
             put("keepScreenOn", s.appearance.keepScreenOn)
+            put("volumeKeysTurnPages", s.appearance.volumeKeysTurnPages)
         })
 
         root.put("library", JSONObject().apply {
@@ -117,7 +118,8 @@ class JsonSettingsStore(context: Context) : SettingsStore {
             } else {
                 defA.customBrightness
             },
-            keepScreenOn = aObj.optBoolean("keepScreenOn", defA.keepScreenOn)
+            keepScreenOn = aObj.optBoolean("keepScreenOn", defA.keepScreenOn),
+            volumeKeysTurnPages = aObj.optBoolean("volumeKeysTurnPages", defA.volumeKeysTurnPages)
         )
 
         val lObj = root.optJSONObject("library")
